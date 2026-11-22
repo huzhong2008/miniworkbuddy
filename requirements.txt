@@ -1,0 +1,8 @@
+# 核心依赖
+openai>=1.40
+matplotlib>=3.8
+python-docx>=1.1
+
+# 下面这些等做网页界面 / 更复杂分析时再装，取消注释即可
+# streamlit>=1.38
+# pandas>=2.2

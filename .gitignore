@@ -1,0 +1,25 @@
+# 虚拟环境（绝不提交）
+.venv/
+venv/
+env/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 密钥（最重要！）
+.env
+
+# 程序输出
+output/
+*.log
+tmp/
+
+# 编辑器
+.vscode/
+.idea/
+
+# 系统
+.DS_Store
+Thumbs.db

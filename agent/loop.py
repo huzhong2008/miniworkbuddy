@@ -1,0 +1,107 @@
+"""★ 主循环 —— 整个 Agent 的心脏。
+
+这也是作业"红线"要求的部分：规划 → 执行的循环必须自己实现，
+不能用 LangChain / CrewAI / AutoGen 这类框架代劳。
+
+一句话概括这个循环：
+    问模型 → 模型说"我要调某个工具" → 我们真的执行 → 结果喂回给模型
+         → 再问 → … → 直到模型不再要求调工具，说明它认为任务完成了
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Callable
+
+from tools.registry import get_schemas, run_tool
+
+from .prompts import SYSTEM_PROMPT
+
+# 事件回调：把循环里发生的事抛给外面（命令行打印 / 网页实时显示都用它）
+Emit = Callable[[str, dict], None]
+
+
+def _noop(kind: str, data: dict) -> None:
+    pass
+
+
+def parse_arguments(raw) -> dict:
+    """把模型给的参数解析成 dict。
+
+    模型可能返回：标准 JSON、被 ```json 包裹的 JSON、甚至写坏的 JSON。
+    这里做容错，解析失败就返回空 dict —— 后面工具会报"参数不对"，模型因此能自我修正。
+    """
+    if isinstance(raw, dict):
+        return raw
+    if not raw:
+        return {}
+    text = str(raw).strip()
+    if text.startswith("```"):
+        text = text[3:]
+        if text[:4].lower() == "json":
+            text = text[4:]
+        text = text.replace("```", "").strip()
+    try:
+        data = json.loads(text)
+        return data if isinstance(data, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def run_agent(task: str, llm, max_steps: int = 12, emit: Emit | None = None) -> str:
+    emit = emit or _noop
+
+    # 对话历史：模型的"记忆"就是这个列表，每一步都往里面追加
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": task},
+    ]
+    emit("start", {"task": task})
+
+    for step in range(1, max_steps + 1):
+        emit("thinking", {"step": step})
+
+        # ① 问模型：下一步干什么？
+        turn = llm.complete(messages, get_schemas())
+
+        # ② 模型没要求调工具 → 它认为任务完成，退出循环
+        if not turn.tool_calls:
+            emit("final", {"step": step, "content": turn.content})
+            return turn.content or "（模型没有返回内容）"
+
+        # ③ 把模型的"工具调用请求"记进历史（符合 OpenAI 消息格式）
+        messages.append({
+            "role": "assistant",
+            "content": turn.content or "",
+            "tool_calls": [
+                {
+                    "id": c.id,
+                    "type": "function",
+                    "function": {"name": c.name, "arguments": c.arguments},
+                }
+                for c in turn.tool_calls
+            ],
+        })
+
+        # ④ 逐个执行工具，把结果作为 role=tool 的消息喂回去
+        for call in turn.tool_calls:
+            args = parse_arguments(call.arguments)
+            emit("tool_call", {"step": step, "name": call.name, "args": args})
+
+            result = run_tool(call.name, args)
+            ok = not result.startswith("[错误]")
+            emit("tool_result", {
+                "step": step, "name": call.name, "ok": ok, "result": result,
+            })
+
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": result,
+            })
+        # ⑤ 回到 ①，进入下一轮
+
+    # 兜底：防止模型无限循环
+    msg = f"已达到最大步数 {max_steps}，任务未完成，已停止。"
+    emit("final", {"step": max_steps, "content": msg})
+    return msg
