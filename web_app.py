@@ -282,13 +282,50 @@ class Handler(BaseHTTPRequestHandler):
             emit("done", {})
 
 
+def lan_ip() -> str:
+    """取本机在局域网里的 IPv4 地址（用来告诉同伴访问哪个网址）。"""
+    import socket
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))  # 不会真的发包，只是让系统选一张网卡
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+
 def main() -> None:
+    import sys
+
     load_env()
-    host, port = "127.0.0.1", PORT
-    server = ThreadingHTTPServer((host, port), Handler)
-    url = f"http://{host}:{port}"
-    print(f"MiniWorkBuddy 已启动：{url}")
-    print("按 Ctrl+C 停止")
+
+    port = PORT
+    bind = "127.0.0.1"
+    if "--lan" in sys.argv:
+        bind = "0.0.0.0"  # 允许同一局域网内的其他电脑访问
+    if "--port" in sys.argv:
+        idx = sys.argv.index("--port")
+        if idx + 1 < len(sys.argv):
+            port = int(sys.argv[idx + 1])
+
+    try:
+        server = ThreadingHTTPServer((bind, port), Handler)
+    except OSError as exc:
+        print(f"× 端口 {port} 启动失败：{exc}")
+        print(f"  可能已经被占用，换个端口：python web_app.py --port {port + 1}")
+        return
+
+    url = f"http://127.0.0.1:{port}"
+    print("=" * 52)
+    print(f"本机访问：   {url}")
+    if bind == "0.0.0.0":
+        print(f"局域网访问： http://{lan_ip()}:{port}")
+        print("            （同一 WiFi 下的电脑/手机都能打开）")
+        print("            首次运行若弹防火墙提示，点“允许访问”")
+    print("停止服务：   Ctrl + C")
+    print("=" * 52)
+
     try:
         if not __import__("os").environ.get("MINIWORKBUDDY_NO_BROWSER"):
             webbrowser.open(url)
