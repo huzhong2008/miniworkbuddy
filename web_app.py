@@ -48,6 +48,7 @@ PAGE = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="{{FAVICON}}">
 <title>MiniWorkBuddy · 一句话 → 成品</title>
 <style>
   * { box-sizing: border-box; }
@@ -280,6 +281,19 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             emit("files", {"files": list_outputs()})
             emit("done", {})
+
+
+def _inject_favicon(page: str) -> str:
+    """把图标内联成 data URI，让浏览器标签页上显示自己的图标。"""
+    icon = ROOT / "assets" / "app-icon.png"
+    if not icon.exists():
+        return page.replace('<link rel="icon" href="{{FAVICON}}">', "")
+    import base64
+    data = base64.b64encode(icon.read_bytes()).decode("ascii")
+    return page.replace("{{FAVICON}}", f"data:image/png;base64,{data}")
+
+
+PAGE = _inject_favicon(PAGE)
 
 
 def lan_ip() -> str:
