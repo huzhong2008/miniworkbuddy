@@ -10,11 +10,17 @@
 from __future__ import annotations
 
 import json
+import time
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 from .base import Tool
 from .travel_tools import _read_csv
+
+# 缓存目录：联网成功时落盘，失败时回退到上次结果
+CACHE_DIR = Path(__file__).resolve().parent.parent / "output" / "cache"
+CACHE_TTL_SECONDS = 7 * 24 * 3600  # 缓存最多用 7 天
 
 # WMO 天气代码 -> 中文描述
 WEATHER_CODES = {
@@ -28,6 +34,31 @@ WEATHER_CODES = {
     85: "阵雪", 86: "强阵雪",
     95: "雷雨", 96: "雷雨伴冰雹", 99: "强雷雨伴冰雹",
 }
+
+
+def _read_cache(path: Path) -> dict | None:
+    """读取未过期的缓存；没有或过期返回 None。"""
+    try:
+        if not path.exists():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if time.time() - float(data.get("fetched_at", 0)) > CACHE_TTL_SECONDS:
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def _write_cache(path: Path, text: str) -> None:
+    """联网成功后落盘，供断网时兜底。"""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"fetched_at": time.time(), "text": text}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
 
 
 class GetWeather(Tool):
@@ -68,14 +99,37 @@ class GetWeather(Tool):
         }
         url = "https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode(params)
 
-        try:
-            request = urllib.request.Request(url, headers={"User-Agent": "MiniWorkBuddy/1.0"})
-            with urllib.request.urlopen(request, timeout=self.TIMEOUT) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-        except Exception as exc:  # 网络失败 → 降级，不打断任务
+        cache_file = CACHE_DIR / f"weather_{name}.json"
+        payload = None
+        last_error = None
+
+        # 最多尝试 2 次（短暂抖动时第二次往往能成）
+        for attempt in range(2):
+            try:
+                request = urllib.request.Request(url, headers={"User-Agent": "MiniWorkBuddy/1.0"})
+                with urllib.request.urlopen(request, timeout=self.TIMEOUT) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                break
+            except Exception as exc:
+                last_error = exc
+                if attempt == 0:
+                    time.sleep(1.0)
+
+        if payload is None:
+            # ① 有缓存且未过期 → 用缓存，并明确标注
+            cached = _read_cache(cache_file)
+            if cached:
+                age_hours = (time.time() - cached["fetched_at"]) / 3600
+                return (
+                    f"{cached['text']}\n\n"
+                    f"注意：本次联网失败（{type(last_error).__name__}），以上为 "
+                    f"{age_hours:.1f} 小时前缓存的数据，出行前请再次确认。"
+                )
+            # ② 无缓存 → 如实说明，不中断任务
             return (
-                f"天气数据获取失败（{type(exc).__name__}）。"
-                f"可能当前网络不通，建议出行前自行查询{name}天气。"
+                f"天气数据获取失败（{type(last_error).__name__}），且本地无缓存。"
+                f"建议出行前自行查询{name}天气。"
+                f"（提示：检查网络是否可访问 api.open-meteo.com）"
             )
 
         daily = payload.get("daily") or {}
@@ -88,9 +142,10 @@ class GetWeather(Tool):
         lows = daily.get("temperature_2m_min") or []
         rains = daily.get("precipitation_probability_max") or []
 
+        # 改成 Markdown 表格，导出到 Word 时更好看
         lines = [f"{name}未来 {len(dates)} 天天气预报（数据来源：open-meteo.com，实时联网）", ""]
-        lines.append(f"{'日期':<12}{'天气':<8}{'温度':>12}{'降水概率':>10}")
-        lines.append("-" * 46)
+        lines.append("| 日期 | 天气 | 温度 | 降水概率 |")
+        lines.append("| --- | --- | --- | --- |")
         for i, date in enumerate(dates):
             code = codes[i] if i < len(codes) else None
             text = WEATHER_CODES.get(code, "未知")
@@ -99,8 +154,8 @@ class GetWeather(Tool):
             rain = rains[i] if i < len(rains) else None
             temp = f"{low:.0f}~{high:.0f}℃" if high is not None and low is not None else "-"
             rain_text = f"{rain}%" if rain is not None else "-"
-            lines.append(f"{date:<12}{text:<8}{temp:>12}{rain_text:>10}")
-        lines.append("-" * 46)
+            lines.append(f"| {date} | {text} | {temp} | {rain_text} |")
+        lines.append("")
 
         # 给出直接可用的建议
         advice = []
@@ -114,4 +169,7 @@ class GetWeather(Tool):
             lines.append("建议：" + "；".join(advice))
         else:
             lines.append("建议：天气平稳，按常规准备即可")
-        return "\n".join(lines)
+
+        result = "\n".join(lines)
+        _write_cache(cache_file, result)
+        return result
