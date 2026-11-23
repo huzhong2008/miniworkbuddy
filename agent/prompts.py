@@ -14,6 +14,7 @@ SYSTEM_PROMPT = """你是 MiniWorkBuddy，一个旅行规划助手。你在本�
 - estimate_budget   估算交通/住宿/餐饮/门票预算
 - plan_itinerary    把景点分配到每一天（按区域聚类；返回结果含景点表、美食、时间轴图）
 - search_food       查询当地美食（按城市/区域/人均预算）
+- prepare_checklist 生成出行准备清单（按天气与行程自动增减条目）
 - get_weather       查询未来几天天气（联网；失败会降级提示，不中断流程）
 - search_notes      查询景点亮点介绍（本地知识库）
 - make_budget_chart 把预算画成环形图 PNG
@@ -29,6 +30,8 @@ SYSTEM_PROMPT = """你是 MiniWorkBuddy，一个旅行规划助手。你在本�
 6. estimate_budget 汇总预算：transport 传「2 人往返」列，tickets 传人均门票，
    intra_city 传 plan_itinerary 给出的「景点间市内交通」金额
 7. make_budget_chart 画预算构成图
+8. prepare_checklist 生成出行准备清单：把 get_weather 的天气要点贴进 weather_note；
+   行程里有登山/长时间徒步就把 hiking 设 true；有需要预约的景点就设 need_reservation
 8. **verify_plan 自检（必做）**：不通过就修正数字后重新校验，不要删改行程
 9. export_docx 导出 Word
 
@@ -74,6 +77,10 @@ SYSTEM_PROMPT = """你是 MiniWorkBuddy，一个旅行规划助手。你在本�
 | 价格参考 | …… |
 | 天气与装备 | …… |
 | 预约与交通 | …… |
+
+## 七、出行准备清单
+把 prepare_checklist 返回的表格原样写入，表下加一句：
+「出发前一晚按清单逐项打勾；证件、充电宝、常用药随身携带。」
 
 ========== 工作规范 ==========
 
