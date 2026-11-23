@@ -313,7 +313,7 @@ function renderFiles(list) {
   if (!list || !list.length) {
     const p = document.createElement('div');
     p.className = 'empty';
-    p.textContent = '这次没有生成成品文件。';
+    p.textContent = '本次没有生成新的成品文件（可展开下方执行过程查看详情）';
     filesEl.appendChild(p);
     return;
   }
@@ -445,12 +445,19 @@ btn.onclick = function () {
 """
 
 
-def list_outputs() -> list[dict]:
+def list_outputs(since: float | None = None) -> list[dict]:
+    """列出 output/ 里的成品。
+
+    since 给定时，只返回该时间点之后生成/修改的文件——
+    避免把历史运行留下的成品混进"本次结果"里。
+    """
     if not OUTPUT.exists():
         return []
     items = []
     for f in sorted(OUTPUT.iterdir()):
         if f.is_file() and not f.name.startswith("."):
+            if since is not None and f.stat().st_mtime < since - 2:
+                continue
             items.append({"name": f.name, "size": max(1, round(f.stat().st_size / 1024))})
     return items
 
@@ -495,8 +502,9 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, b"not found")
 
     def _run(self, query: dict):
-        task = (query.get("task") or ["把 data/sales.csv 按月份汇总出一份报告"])[0]
+        task = (query.get("task") or ["上海出发，杭州3天，两个人，预算3000"])[0]
         mode = (query.get("mode") or ["mock"])[0]
+        started = __import__("time").time()
 
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -526,7 +534,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:  # 任何异常都反馈给前端，页面不会卡住
             emit("error", {"message": f"{type(exc).__name__}: {exc}"})
         finally:
-            emit("files", {"files": list_outputs()})
+            emit("files", {"files": list_outputs(started)})
             emit("done", {})
 
 
