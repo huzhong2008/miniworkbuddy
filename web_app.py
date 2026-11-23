@@ -109,6 +109,26 @@ PAGE = """
   .plan li.done{color:#94a3b8;text-decoration:line-through}
   .plan-head{font-size:12px;color:#6b7280;margin-bottom:10px;display:flex;justify-content:space-between}
   #planCard{display:none}
+  .status{font-size:14px;color:#334155;display:flex;align-items:center;gap:9px}
+  .pulse{width:9px;height:9px;border-radius:50%;background:#2563eb;animation:pulse 1.1s infinite}
+  @keyframes pulse{
+    0%{opacity:.25;transform:scale(.8)}
+    50%{opacity:1;transform:scale(1.2)}
+    100%{opacity:.25;transform:scale(.8)}
+  }
+  #statusCard{display:none}
+  #resultCard{display:none}
+  .result-label{font-size:12px;color:#6b7280;margin-bottom:10px;letter-spacing:.5px}
+  #resultBody{font-size:15px;line-height:1.8;white-space:pre-wrap;color:#1f2937}
+  details#detailCard summary{
+    cursor:pointer;font-size:13px;color:#475569;font-weight:600;
+    list-style:none;user-select:none;
+  }
+  details#detailCard summary::-webkit-details-marker{display:none}
+  details#detailCard summary:before{content:"▸ ";color:#94a3b8}
+  details#detailCard[open] summary:before{content:"▾ "}
+  details#detailCard summary:hover{color:#2563eb}
+  #log{margin-top:14px}
   .empty{color:#94a3b8;font-size:14px;padding:8px 0}
   .step{position:relative;padding:0 0 20px 34px}
   .step:before{content:"";position:absolute;left:11px;top:26px;bottom:2px;width:2px;background:var(--line)}
@@ -176,10 +196,20 @@ PAGE = """
     <ul class="plan" id="planList"></ul>
   </div>
 
-  <div class="card">
-    <div id="log"><div class="empty">执行过程会实时显示在这里。点「开始执行」试试。</div></div>
+  <div class="card" id="statusCard">
+    <div class="status"><span class="pulse"></span><span id="statusText">准备就绪</span></div>
+  </div>
+
+  <div class="card" id="resultCard">
+    <div class="result-label">最终结果</div>
+    <div id="resultBody"></div>
     <div class="files" id="files"></div>
   </div>
+
+  <details class="card" id="detailCard" open>
+    <summary id="detailSummary">执行过程</summary>
+    <div id="log"><div class="empty">执行过程会实时显示在这里。点「开始执行」试试。</div></div>
+  </details>
 </div>
 
 <script>
@@ -192,6 +222,13 @@ const EXAMPLES = [
 
 const logEl = document.getElementById('log');
 const filesEl = document.getElementById('files');
+const statusCard = document.getElementById('statusCard');
+const statusText = document.getElementById('statusText');
+const resultCard = document.getElementById('resultCard');
+const resultBody = document.getElementById('resultBody');
+const detailCard = document.getElementById('detailCard');
+const detailSummary = document.getElementById('detailSummary');
+let stepCount = 0;
 const btn = document.getElementById('run');
 const mock = document.getElementById('mock');
 const timerEl = document.getElementById('timer');
@@ -330,6 +367,13 @@ btn.onclick = function () {
   planList.innerHTML = '';
   planCard.style.display = 'none';
   planCounter.textContent = '';
+  resultCard.style.display = 'none';
+  resultBody.textContent = '';
+  statusCard.style.display = 'block';
+  statusText.textContent = '正在请求模型…';
+  detailCard.open = true;
+  detailSummary.textContent = '执行过程';
+  stepCount = 0;
   btn.disabled = true;
   btn.textContent = '执行中…';
 
@@ -349,25 +393,36 @@ btn.onclick = function () {
 
     if (ev.kind === 'start') {
       addStep('s-think', '▶', '任务', d.task);
+      statusText.textContent = '正在规划…';
     } else if (ev.kind === 'plan') {
       renderPlan(d.steps);
     } else if (ev.kind === 'plan_progress') {
       updatePlan(d.done, d.total);
     } else if (ev.kind === 'tool_call') {
+      statusText.textContent = '第 ' + d.step + ' 步 · 调用 ' + d.name;
       addStep('s-call', String(d.step), '调用工具 ' + d.name, JSON.stringify(d.args, null, 2));
     } else if (ev.kind === 'tool_result') {
+      stepCount += 1;
+      statusText.textContent = '第 ' + d.step + ' 步 · ' + d.name + (d.ok ? ' 完成' : ' 失败');
       addStep(d.ok ? 's-ok' : 's-fail', d.ok ? '✓' : '!',
         d.name + (d.ok ? ' 返回' : ' 失败'), d.result);
     } else if (ev.kind === 'final') {
+      statusText.textContent = '已完成';
+      resultBody.textContent = d.content;
+      resultCard.style.display = 'block';
       addStep('s-final', '★', '完成', d.content);
     } else if (ev.kind === 'files') {
       renderFiles(d.files);
     } else if (ev.kind === 'error') {
+      statusText.textContent = '执行出错';
       addStep('s-fail', '!', '出错', d.message);
     } else if (ev.kind === 'done') {
       stopTimer();
       const secs = ((Date.now() - startedAt) / 1000).toFixed(1);
       timerEl.textContent = '总用时 ' + secs + ' 秒';
+      detailSummary.textContent = '执行过程（' + stepCount + ' 步，用时 ' + secs + ' 秒）· 点开查看';
+      detailCard.open = false;
+      statusCard.style.display = 'none';
       btn.disabled = false;
       btn.textContent = '再执行一次';
       if (es) { es.close(); es = null; }
