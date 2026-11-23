@@ -84,7 +84,13 @@ class MockLLM:
             call(4, "estimate_budget", {
                 "days": 3, "people": 2, "level": "舒适", "transport": 292, "tickets": 110,
             }),
-            call(5, "export_docx", {
+            call(5, "make_budget_chart", {
+                "categories": "交通,住宿,餐饮,市内交通,门票",
+                "values": "292,800,900,300,220",
+                "out": "output/budget.png",
+                "title": "杭州3日游 · 预算构成（2人）",
+            }),
+            call(6, "export_docx", {
                 "title": "杭州 3 日行程方案（上海出发 · 2 人）",
                 "sections": (
                     "## 需求与假设\n"
@@ -100,6 +106,7 @@ class MockLLM:
                     "- 良渚博物院（90 分钟，免费）→ 良渚古城遗址公园（150 分钟，60 元）\n"
                     "## 预算估算（2 人 · 舒适档）\n"
                     "- 交通 292 + 住宿 800 + 餐饮 900 + 市内交通 300 + 门票 220 ≈ 2512 元，人均约 1256 元\n"
+                    "[图片:output/budget.png]\n"
                     "## 注意事项\n"
                     "- 票价与预算为参考估算，实际以购票平台为准；灵隐寺等热门景点需提前预约。"
                 ),

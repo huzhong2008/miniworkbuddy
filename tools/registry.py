@@ -13,13 +13,20 @@ from __future__ import annotations
 from .base import Tool
 from .chart_tools import MakeChart
 from .doc_tools import ExportDocx
-from .travel_tools import CompareTransport, EstimateBudget, PlanItinerary, SearchSpots
+from .travel_tools import (
+    BudgetChart,
+    CompareTransport,
+    EstimateBudget,
+    PlanItinerary,
+    SearchSpots,
+)
 
 _TOOL_LIST: list[Tool] = [
     SearchSpots(),
     CompareTransport(),
     EstimateBudget(),
     PlanItinerary(),
+    BudgetChart(),
     MakeChart(),
     ExportDocx(),
 ]

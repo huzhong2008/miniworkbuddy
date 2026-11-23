@@ -233,14 +233,15 @@ class CompareTransport(Tool):
         if calibrated:
             lines.append(f"该线路有 {len(calibrated)} 种方式的真实参考价，已用于校准")
         lines.append("")
-        lines.append(f"{'方式':<6}{'门到门':>10}{'人均':>9}{'总价':>10}  说明")
-        lines.append("-" * 64)
+        lines.append(f"{'方式':<6}{'门到门':>10}{'人均单程':>10}{'往返合计':>10}  说明")
+        lines.append("-" * 68)
         for op in options:
             hours = op["门到门"] / 60
             lines.append(
-                f"{op['方式']:<6}{hours:>8.1f}小时{op['人均']:>8.0f}元{op['总价']:>9.0f}元  {op['说明']}"
+                f"{op['方式']:<6}{hours:>8.1f}小时{op['人均']:>8.0f}元{op['总价'] * 2:>8.0f}元  {op['说明']}"
             )
-        lines.append("-" * 64)
+        lines.append("-" * 68)
+        lines.append("注：上表「往返合计」= 人均单程 × 人数 × 2；调用 estimate_budget 时 transport 参数请传往返合计。")
 
         # 推荐逻辑：短途优先高铁，长途优先飞机，人多且中等距离考虑自驾
         best = min(options[:2], key=lambda o: o["总价"] + o["门到门"] * 1.5)
@@ -249,7 +250,7 @@ class CompareTransport(Tool):
         lines.append("")
         lines.append(
             f"推荐：{best['方式']}（门到门约 {best['门到门'] / 60:.1f} 小时，"
-            f"{people} 人合计 {best['总价']:.0f} 元）"
+            f"{people} 人单程 {best['总价']:.0f} 元，往返共 {best['总价'] * 2:.0f} 元）"
         )
         lines.append("注意：票价为参考估算（里程×单价，部分线路用真实参考价校准），实际以购票平台为准。")
         return "\n".join(lines)
@@ -443,3 +444,86 @@ class PlanItinerary(Tool):
             lines.append("")
         lines.append(f"门票合计约 {total_ticket:.0f} 元／人；未安排的景点可作备选。")
         return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- make_budget_chart
+
+class BudgetChart(Tool):
+    name = "make_budget_chart"
+    description = (
+        "把预算数据画成环形图（饼图），保存为 PNG，可插入 Word 报告。"
+        "categories 与 values 用逗号分隔，一一对应。"
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "categories": {
+                "type": "string",
+                "description": "项目名，逗号分隔，例如 交通,住宿,餐饮,市内交通,门票",
+            },
+            "values": {
+                "type": "string",
+                "description": "对应金额，逗号分隔，例如 292,800,900,300,220",
+            },
+            "out": {"type": "string", "description": "输出图片路径，默认 output/budget.png"},
+            "title": {"type": "string", "description": "图表标题"},
+        },
+        "required": ["categories", "values"],
+    }
+
+    COLORS = ["#2563eb", "#7c3aed", "#0ea5e9", "#22c55e", "#f59e0b", "#ef4444", "#14b8a6"]
+
+    def run(self, categories: str, values: str, out: str = "output/budget.png",
+            title: str = "预算构成") -> str:
+        try:
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+        except ImportError as e:
+            raise RuntimeError("缺少 matplotlib，请先执行：pip install matplotlib") from e
+
+        cats = [c.strip() for c in str(categories).replace("，", ",").split(",") if c.strip()]
+        vals = [_num(v, 0) for v in str(values).replace("，", ",").split(",") if v.strip()]
+        if len(cats) != len(vals):
+            raise ValueError(f"categories 有 {len(cats)} 项，values 有 {len(vals)} 项，数量必须一致")
+        if not vals or sum(vals) <= 0:
+            raise ValueError("金额合计为 0，无法画图")
+
+        plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "Arial Unicode MS"]
+        plt.rcParams["axes.unicode_minus"] = False
+
+        fig, ax = plt.subplots(figsize=(7.6, 4.4), dpi=150)
+        colors = self.COLORS[: len(cats)]
+        wedges, _texts, autotexts = ax.pie(
+            vals,
+            autopct=lambda p: f"{p:.0f}%" if p >= 4 else "",
+            startangle=90,
+            colors=colors,
+            wedgeprops=dict(width=0.42, edgecolor="white", linewidth=1.5),
+            pctdistance=0.79,
+        )
+        for text in autotexts:
+            text.set_color("white")
+            text.set_fontsize(10)
+            text.set_fontweight("bold")
+
+        total = sum(vals)
+        ax.text(0, 0.10, f"{total:.0f}", ha="center", va="center", fontsize=20, fontweight="bold")
+        ax.text(0, -0.14, "元", ha="center", va="center", fontsize=10, color="#64748b")
+
+        legend_labels = [f"{c}  {v:.0f} 元（{v / total * 100:.0f}%）" for c, v in zip(cats, vals)]
+        ax.legend(wedges, legend_labels, loc="center left", bbox_to_anchor=(1.0, 0.5),
+                  frameon=False, fontsize=10)
+        ax.set_title(title, fontsize=14, pad=16)
+        fig.tight_layout()
+
+        target = Path(out)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(target, bbox_inches="tight")
+        plt.close(fig)
+
+        top = max(zip(cats, vals), key=lambda kv: kv[1])
+        return (
+            f"已生成预算环形图：{out}（合计 {total:.0f} 元，"
+            f"占比最高：{top[0]} {top[1]:.0f} 元）"
+        )
