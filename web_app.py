@@ -43,7 +43,8 @@ def load_env(path: Path = ROOT / ".env") -> None:
         os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
 
-PAGE = """<!DOCTYPE html>
+PAGE = """
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -51,145 +52,282 @@ PAGE = """<!DOCTYPE html>
 <link rel="icon" href="{{FAVICON}}">
 <title>MiniWorkBuddy · 一句话 → 成品</title>
 <style>
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; min-height: 100vh; font-family: "Microsoft YaHei", system-ui, sans-serif;
-    background: linear-gradient(160deg, #0f172a 0%, #1e293b 55%, #0b1220 100%);
-    color: #e2e8f0; display: flex; justify-content: center; padding: 32px 20px;
+  :root{
+    --bg:#f5f7fa; --card:#ffffff; --text:#1f2937; --muted:#6b7280;
+    --line:#e5e7eb; --accent:#2563eb; --accent2:#7c3aed;
+    --ok:#16a34a; --err:#dc2626;
+    --radius:14px;
+    --shadow:0 1px 3px rgba(16,24,40,.06), 0 8px 24px rgba(16,24,40,.05);
   }
-  .wrap { width: 100%; max-width: 980px; }
-  h1 { font-size: 26px; margin: 0 0 6px; letter-spacing: .5px; }
-  .sub { color: #94a3b8; font-size: 14px; margin-bottom: 22px; }
-  .card {
-    background: rgba(30, 41, 59, .75); border: 1px solid #334155;
-    border-radius: 14px; padding: 18px; margin-bottom: 18px;
-    backdrop-filter: blur(6px);
+  *{box-sizing:border-box}
+  body{
+    margin:0;padding:28px 18px 60px;background:var(--bg);color:var(--text);
+    font-family:"Microsoft YaHei","Segoe UI",system-ui,sans-serif;line-height:1.65;
+    -webkit-font-smoothing:antialiased;
   }
-  textarea {
-    width: 100%; min-height: 76px; resize: vertical; padding: 12px 14px;
-    border-radius: 10px; border: 1px solid #475569; background: #0f172a;
-    color: #e2e8f0; font-size: 15px; font-family: inherit; line-height: 1.6;
+  .wrap{max-width:920px;margin:0 auto}
+  header{display:flex;align-items:center;gap:12px}
+  header img{width:42px;height:42px;border-radius:11px;box-shadow:var(--shadow)}
+  h1{font-size:22px;margin:0;letter-spacing:.3px}
+  .sub{color:var(--muted);font-size:13px;margin:1px 0 0}
+  .caps{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0 18px}
+  .chip{font-size:12px;padding:4px 11px;border-radius:999px;background:#eef2ff;
+        color:#3730a3;border:1px solid #e0e7ff}
+  .chip.plain{background:#f8fafc;color:#475569;border-color:var(--line)}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+        box-shadow:var(--shadow);padding:18px;margin-bottom:16px}
+  textarea{
+    width:100%;min-height:76px;resize:vertical;padding:12px 14px;border-radius:10px;
+    border:1px solid var(--line);font:inherit;color:var(--text);background:#fbfdff;
   }
-  textarea:focus { outline: 2px solid #38bdf8; border-color: transparent; }
-  .row { display: flex; align-items: center; gap: 12px; margin-top: 12px; flex-wrap: wrap; }
-  button {
-    padding: 10px 22px; border: 0; border-radius: 10px; cursor: pointer;
-    background: linear-gradient(135deg, #0ea5e9, #2563eb); color: #fff;
-    font-size: 15px; font-weight: 600; font-family: inherit; transition: .15s;
+  textarea:focus{outline:2px solid #dbeafe;border-color:var(--accent)}
+  .chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+  .ex{
+    font-size:12px;padding:5px 10px;border-radius:8px;border:1px dashed #cbd5e1;
+    background:#f8fafc;color:#475569;cursor:pointer;user-select:none;
   }
-  button:hover:not(:disabled) { transform: translateY(-1px); box-shadow: 0 6px 18px rgba(37,99,235,.4); }
-  button:disabled { opacity: .55; cursor: not-allowed; }
-  .hint { color: #64748b; font-size: 13px; }
-  .tag {
-    font-size: 12px; padding: 3px 9px; border-radius: 999px;
-    background: #1e3a8a; color: #bfdbfe; border: 1px solid #1d4ed8;
+  .ex:hover{border-color:var(--accent);color:var(--accent);background:#eff6ff}
+  .row{display:flex;align-items:center;gap:14px;margin-top:14px;flex-wrap:wrap}
+  button.primary{
+    padding:10px 24px;border:0;border-radius:10px;color:#fff;font:inherit;font-weight:600;
+    background:linear-gradient(135deg,var(--accent),var(--accent2));cursor:pointer;
+    transition:filter .15s,transform .1s;
   }
-  #log { display: flex; flex-direction: column; gap: 10px; }
-  .step {
-    border-left: 3px solid #334155; padding: 8px 0 8px 14px;
-    animation: fade .25s ease;
+  button.primary:hover:not(:disabled){filter:brightness(1.07)}
+  button.primary:active:not(:disabled){transform:translateY(1px)}
+  button.primary:disabled{opacity:.6;cursor:not-allowed}
+  .hint{font-size:13px;color:var(--muted)}
+  .timer{margin-left:auto;font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}
+  .empty{color:#94a3b8;font-size:14px;padding:8px 0}
+  .step{position:relative;padding:0 0 20px 34px}
+  .step:before{content:"";position:absolute;left:11px;top:26px;bottom:2px;width:2px;background:var(--line)}
+  .step:last-child{padding-bottom:0}
+  .step:last-child:before{display:none}
+  .dot{
+    position:absolute;left:0;top:2px;width:24px;height:24px;border-radius:50%;
+    display:flex;align-items:center;justify-content:center;
+    font-size:11px;font-weight:700;color:#fff;background:#94a3b8;
   }
-  @keyframes fade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; } }
-  .step .head { font-size: 13px; color: #94a3b8; margin-bottom: 6px; }
-  .step .body { font-size: 14px; line-height: 1.65; white-space: pre-wrap; word-break: break-word; }
-  .s-think { border-left-color: #64748b; }
-  .s-call  { border-left-color: #38bdf8; }
-  .s-ok    { border-left-color: #22c55e; }
-  .s-fail  { border-left-color: #ef4444; }
-  .s-final { border-left-color: #a855f7; }
-  .mono { font-family: Consolas, "Courier New", monospace; font-size: 13px; }
-  .bad { color: #fca5a5; }
-  .good { color: #86efac; }
-  .files { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
-  .files a {
-    display: inline-block; padding: 9px 14px; border-radius: 9px; text-decoration: none;
-    background: #0e7490; color: #cffafe; font-size: 14px; border: 1px solid #0891b2;
+  .s-think .dot{background:#64748b}
+  .s-call  .dot{background:var(--accent)}
+  .s-ok    .dot{background:var(--ok)}
+  .s-fail  .dot{background:var(--err)}
+  .s-final .dot{background:var(--accent2)}
+  .head{font-size:12px;color:var(--muted);margin-bottom:4px}
+  .body{
+    font-size:14px;white-space:pre-wrap;word-break:break-word;
+    background:#f8fafc;border:1px solid var(--line);border-radius:8px;padding:9px 11px;
   }
-  .files a:hover { background: #0891b2; }
-  .empty { color: #475569; font-size: 14px; padding: 8px 0; }
+  .s-call .body{background:#f0f7ff;border-color:#dbeafe;font-family:Consolas,monospace;font-size:13px}
+  .s-final .body{background:#faf5ff;border-color:#e9d5ff}
+  .s-fail .body{background:#fef2f2;border-color:#fecaca}
+  .files{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-top:14px}
+  .file{border:1px solid var(--line);border-radius:10px;padding:12px;background:#fbfdff}
+  .file .name{font-size:13px;font-weight:600;word-break:break-all}
+  .file .meta{font-size:12px;color:var(--muted);margin:2px 0 8px}
+  .file a{display:inline-block;font-size:13px;color:var(--accent);text-decoration:none;font-weight:600}
+  .file a:hover{text-decoration:underline}
+  .file img{width:100%;border-radius:6px;margin-top:10px;border:1px solid var(--line);background:#fff}
+  @media(max-width:560px){
+    body{padding:18px 12px 44px}
+    h1{font-size:19px}
+    .timer{margin-left:0;width:100%}
+  }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>MiniWorkBuddy</h1>
-  <div class="sub">输入一句话，自动拆步骤、调工具、交出成品文件</div>
+  <header>
+    <img src="{{FAVICON}}" alt="MiniWorkBuddy">
+    <div>
+      <h1>MiniWorkBuddy</h1>
+      <p class="sub">一句话 → 自动拆步骤 → 调用工具 → 交出成品文件</p>
+    </div>
+  </header>
+
+  <div class="caps">
+    <span class="chip">支持：CSV 统计 → 图表 → Word 报告</span>
+    <span class="chip plain" id="toolCount">工具加载中…</span>
+  </div>
 
   <div class="card">
     <textarea id="task">把 data/sales.csv 按月份汇总，生成图表，并导出一份 Word 报告</textarea>
+    <div class="chips" id="examples"></div>
     <div class="row">
-      <button id="run">开始执行</button>
+      <button class="primary" id="run">开始执行</button>
       <label class="hint"><input type="checkbox" id="mock" checked> 离线模式（Mock，不花钱）</label>
-      <span class="tag" id="tools"></span>
+      <span class="timer" id="timer"></span>
     </div>
   </div>
 
   <div class="card">
-    <div id="log"><div class="empty">执行过程会实时显示在这里…</div></div>
+    <div id="log"><div class="empty">执行过程会实时显示在这里。点「开始执行」试试。</div></div>
     <div class="files" id="files"></div>
   </div>
 </div>
 
 <script>
+const EXAMPLES = [
+  '把 data/sales.csv 按月份汇总，生成图表，并导出一份 Word 报告',
+  '分析 data/sales.csv，按产品汇总金额，生成柱状图并导出 Word',
+  'data/sales.csv 里哪个产品卖得最多？按数量统计并出报告',
+  'data/sales.csv 这批数据能说明什么问题？给我一份带图的完整分析报告'
+];
+
 const logEl = document.getElementById('log');
 const filesEl = document.getElementById('files');
 const btn = document.getElementById('run');
 const mock = document.getElementById('mock');
+const timerEl = document.getElementById('timer');
+const examplesEl = document.getElementById('examples');
+const taskEl = document.getElementById('task');
 
-fetch('/info').then(r => r.json()).then(d => {
-  document.getElementById('tools').textContent = d.tools.length + ' 个工具已就绪';
+EXAMPLES.forEach(function (text, i) {
+  const chip = document.createElement('span');
+  chip.className = 'ex';
+  chip.textContent = (i + 1) + '．' + (text.length > 20 ? text.slice(0, 20) + '…' : text);
+  chip.title = text;
+  chip.onclick = function () { taskEl.value = text; taskEl.focus(); };
+  examplesEl.appendChild(chip);
 });
 
-function addStep(cls, head, body) {
-  const div = document.createElement('div');
-  div.className = 'step ' + cls;
-  div.innerHTML = '<div class="head"></div><div class="body"></div>';
-  div.querySelector('.head').textContent = head;
-  div.querySelector('.body').textContent = body;
-  logEl.appendChild(div);
-  div.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-}
+fetch('/info').then(function (r) { return r.json(); }).then(function (d) {
+  document.getElementById('toolCount').textContent = d.tools.length + ' 个工具已就绪';
+}).catch(function () {
+  document.getElementById('toolCount').textContent = '工具信息不可用';
+});
 
 let es = null;
-btn.onclick = () => {
-  if (es) { es.close(); }
+let startedAt = 0;
+let ticker = null;
+
+function addStep(cls, dotText, label, text) {
+  const step = document.createElement('div');
+  step.className = 'step ' + cls;
+
+  const dot = document.createElement('div');
+  dot.className = 'dot';
+  dot.textContent = dotText;
+
+  const head = document.createElement('div');
+  head.className = 'head';
+  head.textContent = label;
+
+  const body = document.createElement('div');
+  body.className = 'body';
+  body.textContent = text;
+
+  step.appendChild(dot);
+  step.appendChild(head);
+  step.appendChild(body);
+  logEl.appendChild(step);
+  step.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+
+function renderFiles(list) {
+  filesEl.innerHTML = '';
+  if (!list || !list.length) {
+    const p = document.createElement('div');
+    p.className = 'empty';
+    p.textContent = '这次没有生成成品文件。';
+    filesEl.appendChild(p);
+    return;
+  }
+  const imageExts = ['.png', '.jpg', '.jpeg', '.webp', '.gif'];
+  list.forEach(function (f) {
+    const card = document.createElement('div');
+    card.className = 'file';
+
+    const name = document.createElement('div');
+    name.className = 'name';
+    name.textContent = f.name;
+
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.textContent = f.size + ' KB';
+
+    const link = document.createElement('a');
+    link.href = '/output/' + encodeURIComponent(f.name);
+    link.target = '_blank';
+    link.textContent = '打开 / 下载';
+
+    card.appendChild(name);
+    card.appendChild(meta);
+    card.appendChild(link);
+
+    const lower = f.name.toLowerCase();
+    let isImage = false;
+    for (let i = 0; i < imageExts.length; i++) {
+      if (lower.endsWith(imageExts[i])) { isImage = true; break; }
+    }
+    if (isImage) {
+      const img = document.createElement('img');
+      img.src = '/output/' + encodeURIComponent(f.name);
+      img.alt = f.name;
+      card.appendChild(img);
+    }
+    filesEl.appendChild(card);
+  });
+}
+
+function stopTimer() {
+  if (ticker) { clearInterval(ticker); ticker = null; }
+}
+
+btn.onclick = function () {
+  if (es) { es.close(); es = null; }
+  stopTimer();
+
   logEl.innerHTML = '';
   filesEl.innerHTML = '';
   btn.disabled = true;
   btn.textContent = '执行中…';
 
-  const task = document.getElementById('task').value.trim();
-  const url = '/run?task=' + encodeURIComponent(task) + '&mode=' + (mock.checked ? 'mock' : 'llm');
-  es = new EventSource(url);
+  startedAt = Date.now();
+  timerEl.textContent = '已用时 0.0 秒';
+  ticker = setInterval(function () {
+    timerEl.textContent = '已用时 ' + ((Date.now() - startedAt) / 1000).toFixed(1) + ' 秒';
+  }, 100);
 
-  es.onmessage = e => {
+  const task = taskEl.value.trim() || '把 data/sales.csv 按月份汇总出一份报告';
+  const mode = mock.checked ? 'mock' : 'llm';
+  es = new EventSource('/run?task=' + encodeURIComponent(task) + '&mode=' + mode);
+
+  es.onmessage = function (e) {
     const ev = JSON.parse(e.data);
     const d = ev.data || {};
-    if (ev.kind === 'start')  addStep('s-think', '任务', d.task);
-    if (ev.kind === 'thinking') addStep('s-think', '第 ' + d.step + ' 步', '思考中…');
-    if (ev.kind === 'tool_call') addStep('s-call', '第 ' + d.step + ' 步 · 调用工具 ' + d.name, JSON.stringify(d.args, null, 2));
-    if (ev.kind === 'tool_result') addStep(d.ok ? 's-ok' : 's-fail',
-        '第 ' + d.step + ' 步 · ' + d.name + ' 返回', d.result);
-    if (ev.kind === 'final') { addStep('s-final', '完成', d.content); }
-    if (ev.kind === 'files') {
-      if (!d.files.length) { filesEl.innerHTML = '<div class="empty">没有生成成品文件</div>'; }
-      d.files.forEach(f => {
-        const a = document.createElement('a');
-        a.href = '/output/' + encodeURIComponent(f.name);
-        a.textContent = '下载 ' + f.name + ' (' + f.size + ' KB)';
-        a.target = '_blank';
-        filesEl.appendChild(a);
-      });
-    }
-    if (ev.kind === 'error') { addStep('s-fail', '出错', d.message); }
-    if (ev.kind === 'done') {
+
+    if (ev.kind === 'start') {
+      addStep('s-think', '▶', '任务', d.task);
+    } else if (ev.kind === 'tool_call') {
+      addStep('s-call', String(d.step), '调用工具 ' + d.name, JSON.stringify(d.args, null, 2));
+    } else if (ev.kind === 'tool_result') {
+      addStep(d.ok ? 's-ok' : 's-fail', d.ok ? '✓' : '!',
+        d.name + (d.ok ? ' 返回' : ' 失败'), d.result);
+    } else if (ev.kind === 'final') {
+      addStep('s-final', '★', '完成', d.content);
+    } else if (ev.kind === 'files') {
+      renderFiles(d.files);
+    } else if (ev.kind === 'error') {
+      addStep('s-fail', '!', '出错', d.message);
+    } else if (ev.kind === 'done') {
+      stopTimer();
+      const secs = ((Date.now() - startedAt) / 1000).toFixed(1);
+      timerEl.textContent = '总用时 ' + secs + ' 秒';
       btn.disabled = false;
-      btn.textContent = '开始执行';
-      es.close(); es = null;
+      btn.textContent = '再执行一次';
+      if (es) { es.close(); es = null; }
     }
   };
-  es.onerror = () => {
-    if (es) { addStep('s-fail', '连接中断', '与服务器的连接断开了，请看服务器终端输出'); es.close(); es = null; }
-    btn.disabled = false; btn.textContent = '开始执行';
+
+  es.onerror = function () {
+    if (!es) { return; }
+    stopTimer();
+    addStep('s-fail', '!', '连接中断', '与服务器的连接断开了。请看启动服务的那个窗口里有没有报错。');
+    es.close();
+    es = null;
+    btn.disabled = false;
+    btn.textContent = '重新执行';
   };
 };
 </script>

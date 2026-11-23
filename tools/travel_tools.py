@@ -1,0 +1,438 @@
+"""旅游规划工具集。
+
+四个核心工具：
+  search_spots       按城市/标签/预算筛景点        （读文件）
+  compare_transport   出发地→目的地 多方式对比      （算数据）
+  estimate_budget     汇总交通/住宿/餐饮/门票       （算数据）
+  plan_itinerary      把景点分配到每一天            （核心算法）
+
+所有工具的异常都会被 tools/registry.py 转成 "[错误] ..." 字符串回填给模型，
+所以这里只管抛出清晰的异常信息即可。
+"""
+
+from __future__ import annotations
+
+import csv
+import math
+from collections import defaultdict
+from pathlib import Path
+
+from .base import Tool
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA = ROOT / "data"
+
+
+# ---------------------------------------------------------------- 通用工具函数
+
+def _read_csv(name: str) -> list[dict]:
+    path = DATA / name
+    if not path.exists():
+        raise FileNotFoundError(f"找不到数据文件 data/{name}")
+    with path.open("r", encoding="utf-8-sig", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def _num(value, default: float = 0.0) -> float:
+    # 模型可能传数字也可能传字符串，统一先转成 float
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    text = str(value or "").strip().replace(",", "")
+    if not text or text in ("?", "-", "待填"):
+        return default
+    try:
+        return float(text)
+    except ValueError:
+        # 支持 "60-80" 这种区间，取中位数
+        if "-" in text:
+            left, _, right = text.partition("-")
+            try:
+                return (float(left) + float(right)) / 2
+            except ValueError:
+                return default
+        return default
+
+
+def haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """两点间直线距离（公里）。"""
+    radius = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dlambda / 2) ** 2
+    return 2 * radius * math.asin(math.sqrt(a))
+
+
+def _split_tags(text: str) -> list[str]:
+    if not text:
+        return []
+    return [t.strip() for t in str(text).replace("|", ",").replace("、", ",").split(",") if t.strip()]
+
+
+# ---------------------------------------------------------------- search_spots
+
+class SearchSpots(Tool):
+    name = "search_spots"
+    description = (
+        "按城市筛选景点，可选按偏好标签（如 自然、人文、美食）和门票上限过滤。"
+        "返回景点清单，含门票、建议时长、所在区域。这是规划行程的第一步。"
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "city": {"type": "string", "description": "城市名，例如 杭州、西安、成都、北京"},
+            "tags": {"type": "string", "description": "偏好标签，多个用 | 分隔，例如 自然|人文；留空表示不限"},
+            "max_price": {"type": "number", "description": "门票上限（元），0 或留空表示不限"},
+            "limit": {"type": "integer", "description": "最多返回多少个景点，默认 12"},
+        },
+        "required": ["city"],
+    }
+
+    def run(self, city: str, tags: str = "", max_price: float = 0, limit: int = 12) -> str:
+        rows = _read_csv("spots.csv")
+        city = city.strip()
+        matched = [r for r in rows if r["城市"].strip() == city]
+        if not matched:
+            cities = sorted({r["城市"].strip() for r in rows})
+            raise ValueError(f"没有城市「{city}」的景点数据。目前支持：{', '.join(cities)}")
+
+        wanted = _split_tags(tags)
+        cap = _num(max_price, 0)
+        picked = []
+        for r in matched:
+            price = _num(r["门票"], 0)
+            if cap and price > cap:
+                continue
+            r["_tags"] = _split_tags(r["标签"])
+            r["_price"] = price
+            r["_minutes"] = int(_num(r["建议时长"], 90))
+            r["_score"] = sum(2 for t in wanted if t in r["_tags"]) + (1 if price == 0 else 0)
+            picked.append(r)
+
+        if not picked:
+            raise ValueError(
+                f"{city} 没有符合条件（标签={tags or '不限'}, 门票≤{cap or '不限'}）的景点，请放宽条件"
+            )
+
+        picked.sort(key=lambda r: (-r["_score"], r["_price"], r["名称"]))
+        picked = picked[: max(1, int(limit))]
+
+        lines = [f"{city} 共筛出 {len(picked)} 个景点（标签：{tags or '不限'}，门票上限：{cap or '不限'}）", ""]
+        lines.append(f"{'景点':<18}{'区域':<10}{'门票':>7}{'时长':>7}  标签")
+        lines.append("-" * 62)
+        for r in picked:
+            price_text = "免费" if r["_price"] == 0 else f"{r['_price']:.0f}元"
+            lines.append(
+                f"{r['名称']:<18}{r['区域']:<10}{price_text:>7}{r['_minutes']:>6}分  {'|'.join(r['_tags'])}"
+            )
+        total_ticket = sum(r["_price"] for r in picked)
+        lines.append("-" * 62)
+        lines.append(f"以上景点门票合计 {total_ticket:.0f} 元／人，总游览时长 {sum(r['_minutes'] for r in picked)} 分钟")
+        return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- compare_transport
+
+class CompareTransport(Tool):
+    name = "compare_transport"
+    description = (
+        "比较从出发城市到目的地城市的多种交通方式（高铁/飞机/自驾），"
+        "给出票价、里程、门到门耗时和推荐。票价是参考估算，不是实时票价。"
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "origin": {"type": "string", "description": "出发城市，例如 上海"},
+            "destination": {"type": "string", "description": "目的地城市，例如 杭州"},
+            "people": {"type": "integer", "description": "出行人数，默认 2"},
+        },
+        "required": ["origin", "destination"],
+    }
+
+    def run(self, origin: str, destination: str, people: int = 2) -> str:
+        cities = {r["城市"].strip(): r for r in _read_csv("cities.csv")}
+        rates = {r["方式"].strip(): r for r in _read_csv("transport_rates.csv")}
+        routes = _read_csv("routes.csv")
+
+        for name in (origin, destination):
+            if name.strip() not in cities:
+                raise ValueError(
+                    f"没有城市「{name}」的坐标数据。目前支持：{', '.join(cities)}"
+                )
+        o, d = cities[origin.strip()], cities[destination.strip()]
+        straight = haversine(float(o["纬度"]), float(o["经度"]), float(d["纬度"]), float(d["经度"]))
+        km = straight * 1.2  # 绕行系数
+
+        people = max(1, int(_num(people, 2)))
+
+        def rate(mode: str) -> tuple[float, float]:
+            row = rates.get(mode)
+            if not row:
+                return 0.0, 0.0
+            return _num(row["单价元每公里"]), _num(row["固定费"])
+
+        # 校准：如果 routes.csv 里有这条线路的真实参考价，优先采用
+        calibrated = {}
+        for r in routes:
+            if r["出发"].strip() == origin.strip() and r["到达"].strip() == destination.strip():
+                calibrated[r["方式"].strip()] = (_num(r["参考价"]), _num(r["参考时长"]))
+
+        options = []
+
+        # 高铁
+        g_rate, g_fixed = rate("高铁G")
+        g_price, g_minutes = calibrated.get("高铁", (round((g_rate * km + g_fixed) / 5) * 5, km / 200 * 60))
+        options.append({
+            "方式": "高铁",
+            "时长": g_minutes,
+            "门到门": g_minutes + 60,      # 家→站 30 + 提前 30 + 站→酒店 0（并入 60）
+            "人均": g_price,
+            "总价": g_price * people,
+            "说明": "市区到市区，准点",
+        })
+
+        # 飞机
+        a_rate, a_fixed = rate("飞机")
+        a_price, a_minutes = calibrated.get("飞机", (round((a_rate * km + a_fixed) / 10) * 10, 90 + km / 12))
+        options.append({
+            "方式": "飞机",
+            "时长": a_minutes,
+            "门到门": a_minutes + 150,     # 家→机场 60 + 提前 90
+            "人均": a_price,
+            "总价": a_price * people,
+            "说明": "机场远，安检与候机时间长",
+        })
+
+        # 自驾
+        fuel_rate, _ = rate("自驾油费")
+        toll_rate, _ = rate("自驾过路费")
+        car_total = (fuel_rate + toll_rate) * km
+        options.append({
+            "方式": "自驾",
+            "时长": km / 80 * 60,
+            "门到门": km / 80 * 60,
+            "人均": car_total / people,
+            "总价": car_total,
+            "说明": "灵活，但疲劳、停车难（按整车油费+过路费计）",
+        })
+
+        # 大巴
+        b_rate, b_fixed = rate("大巴")
+        b_price = round((b_rate * km + b_fixed) / 5) * 5
+        options.append({
+            "方式": "大巴",
+            "时长": km / 70 * 60,
+            "门到门": km / 70 * 60 + 40,
+            "人均": b_price,
+            "总价": b_price * people,
+            "说明": "便宜但舒适度差",
+        })
+
+        lines = [f"{origin} → {destination}（{people} 人）", ""]
+        lines.append(f"直线距离 {straight:.0f} km，按绕行系数估算实际里程约 {km:.0f} km")
+        if calibrated:
+            lines.append(f"该线路有 {len(calibrated)} 种方式的真实参考价，已用于校准")
+        lines.append("")
+        lines.append(f"{'方式':<6}{'门到门':>10}{'人均':>9}{'总价':>10}  说明")
+        lines.append("-" * 64)
+        for op in options:
+            hours = op["门到门"] / 60
+            lines.append(
+                f"{op['方式']:<6}{hours:>8.1f}小时{op['人均']:>8.0f}元{op['总价']:>9.0f}元  {op['说明']}"
+            )
+        lines.append("-" * 64)
+
+        # 推荐逻辑：短途优先高铁，长途优先飞机，人多且中等距离考虑自驾
+        best = min(options[:2], key=lambda o: o["总价"] + o["门到门"] * 1.5)
+        if people >= 3 and km < 600:
+            best = options[2]
+        lines.append("")
+        lines.append(
+            f"推荐：{best['方式']}（门到门约 {best['门到门'] / 60:.1f} 小时，"
+            f"{people} 人合计 {best['总价']:.0f} 元）"
+        )
+        lines.append("注意：票价为参考估算（里程×单价，部分线路用真实参考价校准），实际以购票平台为准。")
+        return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- estimate_budget
+
+class EstimateBudget(Tool):
+    name = "estimate_budget"
+    description = (
+        "估算旅行预算：交通、住宿、餐饮、市内交通、门票。"
+        "档次可选 经济 / 舒适 / 高档。返回分项金额、人均与总计。"
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "days": {"type": "integer", "description": "旅行天数，例如 3"},
+            "people": {"type": "integer", "description": "人数，默认 2"},
+            "level": {"type": "string", "description": "档次：经济 / 舒适 / 高档，默认 舒适"},
+            "transport": {"type": "number", "description": "往返大交通总额（元），不填按 500/人 计"},
+            "tickets": {"type": "number", "description": "门票总额（元／人），不填按 150/人 计"},
+        },
+        "required": ["days"],
+    }
+
+    LEVELS = {
+        "经济": {"hotel": 200, "meal": 100, "local": 30},
+        "舒适": {"hotel": 400, "meal": 150, "local": 50},
+        "高档": {"hotel": 750, "meal": 250, "local": 100},
+    }
+
+    def run(self, days: int, people: int = 2, level: str = "舒适",
+            transport: float = 0, tickets: float = 0) -> str:
+        days = max(1, int(_num(days, 3)))
+        people = max(1, int(_num(people, 2)))
+        plan = self.LEVELS.get(str(level).strip(), self.LEVELS["舒适"])
+        nights = max(1, days - 1)
+        rooms = math.ceil(people / 2)
+
+        hotel = plan["hotel"] * rooms * nights
+        meal = plan["meal"] * people * days
+        local = plan["local"] * people * days
+        ticket_total = _num(tickets, 150) * people
+        # transport 传的是"往返总额"；没传就按 500 元/人·单程 估算往返
+        given_transport = _num(transport, 0)
+        transport_total = given_transport if given_transport > 0 else 500 * people * 2
+
+        rows = [
+            ("交通（往返）", transport_total),
+            ("住宿", hotel),
+            ("餐饮", meal),
+            ("市内交通", local),
+            ("门票", ticket_total),
+        ]
+        total = sum(v for _, v in rows)
+
+        lines = [
+            f"{days} 天 {people} 人 · {level}档预算估算",
+            "",
+            f"{'项目':<12}{'金额':>12}",
+            "-" * 26,
+        ]
+        for name, value in rows:
+            lines.append(f"{name:<12}{value:>10.0f} 元")
+        lines.append("-" * 26)
+        lines.append(f"{'合计':<12}{total:>10.0f} 元")
+        lines.append(f"{'人均':<12}{total / people:>10.0f} 元")
+        lines.append("")
+        lines.append(
+            f"说明：住宿按 {rooms} 间×{nights} 晚、{plan['hotel']} 元/间估算；"
+            f"餐饮 {plan['meal']} 元/人/天；市内交通 {plan['local']} 元/人/天。"
+        )
+        lines.append("以上为估算值，实际以预订价格为准。")
+        return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- plan_itinerary
+
+class PlanItinerary(Tool):
+    name = "plan_itinerary"
+    description = (
+        "把一个城市的景点分配到每一天，返回每日行程。"
+        "算法：先按区域聚类，再在每日时长和景点数约束下贪心填充，同一天的景点尽量同区域。"
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "city": {"type": "string", "description": "城市名"},
+            "days": {"type": "integer", "description": "天数"},
+            "pace": {"type": "string", "description": "节奏：紧凑 / 悠闲，默认 舒适"},
+            "tags": {"type": "string", "description": "偏好标签，多个用 | 分隔，可不填"},
+        },
+        "required": ["city", "days"],
+    }
+
+    PACE = {
+        "紧凑": {"max_minutes": 480, "max_spots": 3},
+        "舒适": {"max_minutes": 360, "max_spots": 3},
+        "悠闲": {"max_minutes": 240, "max_spots": 2},
+    }
+
+    def run(self, city: str, days: int, pace: str = "舒适", tags: str = "") -> str:
+        days = max(1, int(_num(days, 3)))
+        rule = self.PACE.get(str(pace).strip(), self.PACE["舒适"])
+        wanted = _split_tags(tags)
+
+        rows = [r for r in _read_csv("spots.csv") if r["城市"].strip() == city.strip()]
+        if not rows:
+            cities = sorted({r["城市"].strip() for r in _read_csv("spots.csv")})
+            raise ValueError(f"没有城市「{city}」的数据。目前支持：{', '.join(cities)}")
+
+        pool = []
+        for r in rows:
+            r["_tags"] = _split_tags(r["标签"])
+            r["_price"] = _num(r["门票"], 0)
+            r["_minutes"] = int(_num(r["建议时长"], 90))
+            r["_score"] = sum(2 for t in wanted if t in r["_tags"]) + (1 if r["_price"] == 0 else 0)
+            pool.append(r)
+
+        # 按 区域 -> 评分 排序，形成"区域块"
+        by_area: dict[str, list[dict]] = defaultdict(list)
+        for r in pool:
+            by_area[r["区域"].strip()].append(r)
+        for bucket in by_area.values():
+            bucket.sort(key=lambda r: (-r["_score"], r["_price"]))
+
+        # 区域按"可用景点总时长"降序，优先安排内容多的区域
+        area_order = sorted(by_area, key=lambda a: -sum(x["_minutes"] for x in by_area[a]))
+
+        itinerary: list[list[dict]] = [[] for _ in range(days)]
+        used: set[str] = set()
+
+        for area in area_order:
+            for spot in by_area[area]:
+                if spot["名称"] in used:
+                    continue
+                placed = False
+                # 优先放进"还没排满、且已有同区域景点或为空"的那一天
+                candidates = sorted(
+                    range(days),
+                    key=lambda i: (
+                        0 if any(s["区域"] == area for s in itinerary[i]) else (1 if not itinerary[i] else 2),
+                        sum(s["_minutes"] for s in itinerary[i]),
+                    ),
+                )
+                for i in candidates:
+                    day = itinerary[i]
+                    minutes = sum(s["_minutes"] for s in day)
+                    if len(day) < rule["max_spots"] and minutes + spot["_minutes"] <= rule["max_minutes"]:
+                        day.append(spot)
+                        used.add(spot["名称"])
+                        placed = True
+                        break
+                if not placed:
+                    continue
+
+        # 补齐：某些天太空就从其他天挪，保证每天至少 2 个（如果景点够）
+        total_available = len(used)
+        if total_available >= days * 2:
+            for i, day in enumerate(itinerary):
+                while len(day) < 2:
+                    donor = max(range(days), key=lambda j: len(itinerary[j]))
+                    if donor == i or len(itinerary[donor]) <= 2:
+                        break
+                    day.append(itinerary[donor].pop())
+
+        lines = [f"{city} {days} 天行程（{pace}节奏，偏好：{tags or '不限'}）", ""]
+        total_ticket = 0.0
+        for i, day in enumerate(itinerary, start=1):
+            if not day:
+                lines.append(f"Day{i}：暂无可安排景点（景点数不足）")
+                continue
+            areas = {s["区域"] for s in day}
+            minutes = sum(s["_minutes"] for s in day)
+            price = sum(s["_price"] for s in day)
+            total_ticket += price
+            lines.append(f"Day{i}（{'、'.join(sorted(areas))}，约 {minutes // 60} 小时 {'免费' if price == 0 else f'门票 {price:.0f} 元'}）")
+            for s in day:
+                price_text = "免费" if s["_price"] == 0 else f"{s['_price']:.0f} 元"
+                tags_text = "|".join(s["_tags"])
+                lines.append(f"   · {s['名称']}（{s['_minutes']} 分钟，{price_text}，{tags_text}）")
+            if len(areas) == 1:
+                lines.append(f"   理由：当日景点同属「{next(iter(areas))}」，可减少往返奔波")
+            lines.append("")
+        lines.append(f"门票合计约 {total_ticket:.0f} 元／人；未安排的景点可作备选。")
+        return "\n".join(lines)
