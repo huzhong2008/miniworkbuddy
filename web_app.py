@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import mimetypes
 import threading
+import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -29,6 +30,9 @@ from tools.registry import TOOLS
 ROOT = Path(__file__).resolve().parent
 OUTPUT = ROOT / "output"
 PORT = 8000
+
+# 模块加载时刻：用来判断"服务里跑的是不是最新代码"
+MODULE_LOADED_AT = time.time()
 
 
 def load_env(path: Path = ROOT / ".env") -> None:
@@ -276,7 +280,9 @@ EXAMPLES.forEach(function (text, i) {
 });
 
 fetch('/info').then(function (r) { return r.json(); }).then(function (d) {
-  document.getElementById('toolCount').textContent = d.tools.length + ' 个工具已就绪';
+  const chip = document.getElementById('toolCount');
+  chip.textContent = d.tools.length + ' 个工具已就绪';
+  if (d.built) { chip.title = '服务代码加载于 ' + d.built + '，如果刚改过代码请重启服务'; }
 }).catch(function () {
   document.getElementById('toolCount').textContent = '工具信息不可用';
 });
@@ -485,6 +491,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/info":
             body = json.dumps({
                 "tools": [{"name": t.name, "description": t.description} for t in TOOLS.values()],
+                "built": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(MODULE_LOADED_AT)),
             }, ensure_ascii=False).encode("utf-8")
             return self._send(200, body, "application/json; charset=utf-8")
 
@@ -588,6 +595,9 @@ def main() -> None:
     url = f"http://127.0.0.1:{port}"
     print("=" * 52)
     print(f"本机访问：   {url}")
+    print(f"已加载工具： {len(TOOLS)} 个 —— {', '.join(TOOLS)}")
+    print(f"代码加载于： {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(MODULE_LOADED_AT))}")
+    print("            （改了代码必须重启本服务，否则仍在跑旧代码）")
     if bind == "0.0.0.0":
         print(f"局域网访问： http://{lan_ip()}:{port}")
         print("            （同一 WiFi 下的电脑/手机都能打开）")
