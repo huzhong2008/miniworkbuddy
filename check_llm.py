@@ -62,7 +62,7 @@ def main() -> int:
         )
         print("✓ 连接成功！模型回复：", (resp.choices[0].message.content or "").strip())
         print("\n现在可以跑真模型了：")
-        print('  python app.py "把 data/sales.csv 按月份汇总，生成图表，并导出一份 Word 报告"')
+        print('  python app.py "上海出发，杭州3天，两个人，预算3000，喜欢自然和人文"')
         return 0
     except Exception as exc:
         print(f"x 失败：{type(exc).__name__}")

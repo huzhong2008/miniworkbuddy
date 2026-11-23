@@ -50,6 +50,23 @@ def config_status() -> dict:
     }
 
 
+def fetch_models(base_url: str, api_key: str) -> list[str]:
+    """向服务商拉取可用模型列表（OpenAI 兼容的 GET /models）。"""
+    import urllib.request
+
+    url = (base_url or "https://api.deepseek.com").rstrip("/") + "/models"
+    headers = {"User-Agent": "MiniWorkBuddy/1.0"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=12) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+
+    data = payload.get("data") or payload.get("models") or []
+    ids = sorted({(item.get("id") or item.get("name") or "").strip() for item in data if isinstance(item, dict)})
+    return [i for i in ids if i]
+
+
 def save_config(payload: dict) -> list[str]:
     """把 key / base_url / model 写入 .env，并立刻更新进程内环境变量。
 
@@ -236,6 +253,14 @@ PAGE = """
   .preset .p-name{font-size:13px;font-weight:600;color:#1f2937}
   .preset .p-desc{font-size:11px;color:#8291a6;margin-top:2px}
   .preset.active .p-name{color:var(--accent)}
+  .mini-link{
+    margin-left:6px;font-size:11px;color:var(--accent);background:none;border:0;
+    cursor:pointer;padding:0;font-family:inherit;text-decoration:underline;
+  }
+  .model-list{
+    display:none;width:100%;margin-top:6px;padding:8px 10px;border:1px solid var(--line);
+    border-radius:8px;font:inherit;font-size:13px;color:var(--text);background:#fff;
+  }
   .empty{color:#94a3b8;font-size:14px;padding:8px 0}
   .step{position:relative;padding:0 0 20px 34px}
   .step:before{content:"";position:absolute;left:11px;top:26px;bottom:2px;width:2px;background:var(--line)}
@@ -335,8 +360,11 @@ PAGE = """
         <input id="cfgBase" placeholder="https://api.deepseek.com">
       </label>
       <label class="fld">
-        <span>模型名</span>
+        <span>模型名
+          <button type="button" class="mini-link" id="cfgFetchModels">获取可用列表</button>
+        </span>
         <input id="cfgModel" placeholder="deepseek-chat">
+        <select id="cfgModelList" class="model-list"></select>
       </label>
 
       <div class="dlg-msg" id="cfgMsg"></div>
@@ -368,12 +396,13 @@ let stepCount = 0;
 
 /* ---------------- 选择大模型 ---------------- */
 const MODEL_PRESETS = [
-  { name: 'DeepSeek', desc: '便宜、中文好，推荐', base: 'https://api.deepseek.com', model: 'deepseek-chat', key: 'sk-...' },
+  { name: 'DeepSeek Flash', desc: '便宜快速，推荐', base: 'https://api.deepseek.com', model: 'deepseek-flash', key: 'sk-...' },
+  { name: 'DeepSeek V4 Pro', desc: '更强，单价更高', base: 'https://api.deepseek.com', model: 'deepseek-v4-pro', key: 'sk-...' },
   { name: '通义千问', desc: '阿里云 DashScope', base: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus', key: 'sk-...' },
   { name: '智谱 GLM', desc: 'glm-4-flash 有免费额度', base: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash', key: '填写智谱的 key' },
   { name: 'Moonshot Kimi', desc: '长上下文', base: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k', key: 'sk-...' },
   { name: 'OpenAI', desc: '需要海外网络', base: 'https://api.openai.com/v1', model: 'gpt-4o-mini', key: 'sk-...' },
-  { name: '本地 Ollama', desc: '不联网、不花钱，需先装 Ollama', base: 'http://localhost:11434/v1', model: 'qwen2.5:7b', key: '本地模型不需要，随便填 ollama' }
+  { name: '本地 Ollama', desc: '不联网、不花钱', base: 'http://localhost:11434/api', model: 'qwen2.5:7b', key: '本地模型不需要，随便填 ollama' }
 ];
 
 /* ---------------- 设置 API Key ---------------- */
@@ -447,6 +476,48 @@ function closeConfig() { cfgMask.style.display = 'none'; }
 cfgBtn.onclick = openConfig;
 cfgCancel.onclick = closeConfig;
 cfgMask.onclick = function (e) { if (e.target === cfgMask) { closeConfig(); } };
+
+/* 向服务商拉取真实可用的模型列表 */
+document.getElementById('cfgFetchModels').onclick = function () {
+  const btn = this;
+  const sel = document.getElementById('cfgModelList');
+  btn.disabled = true;
+  btn.textContent = '获取中…';
+  cfgMsg.className = 'dlg-msg';
+  cfgMsg.textContent = '正在向服务商查询可用模型…';
+  fetch('/models', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ base_url: cfgBase.value.trim(), api_key: cfgKey.value.trim() })
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    if (d.ok && d.models && d.models.length) {
+      sel.innerHTML = '';
+      d.models.forEach(function (m) {
+        const opt = document.createElement('option');
+        opt.value = m;
+        opt.textContent = m;
+        sel.appendChild(opt);
+      });
+      // 当前模型若在列表里，默认选中
+      if (d.models.indexOf(cfgModel.value.trim()) >= 0) { sel.value = cfgModel.value.trim(); }
+      sel.style.display = 'block';
+      sel.onchange = function () { cfgModel.value = sel.value; };
+      cfgMsg.className = 'dlg-msg ok';
+      cfgMsg.textContent = '找到 ' + d.models.length + ' 个可用模型，从下拉里选一个即可。';
+    } else {
+      sel.style.display = 'none';
+      cfgMsg.className = 'dlg-msg err';
+      cfgMsg.textContent = (d.error || '没有返回模型列表') + '（可以直接手填模型名）';
+    }
+  }).catch(function (e) {
+    sel.style.display = 'none';
+    cfgMsg.className = 'dlg-msg err';
+    cfgMsg.textContent = '查询失败：' + e;
+  }).finally(function () {
+    btn.disabled = false;
+    btn.textContent = '获取可用列表';
+  });
+};
 
 cfgSave.onclick = function () {
   cfgSave.disabled = true;
@@ -760,9 +831,9 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, b"not found")
 
     def do_POST(self):
-        """接收界面上的「设置 API Key」。"""
+        """接收界面上的「选择大模型」。"""
         parsed = urlparse(self.path)
-        if parsed.path != "/config":
+        if parsed.path not in ("/config", "/models"):
             return self._send(404, b"not found")
 
         try:
@@ -772,6 +843,18 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             body = json.dumps({"ok": False, "error": f"请求格式错误：{exc}"}, ensure_ascii=False)
             return self._send(400, body.encode("utf-8"), "application/json; charset=utf-8")
+
+        if parsed.path == "/models":
+            import os
+            base_url = (payload.get("base_url") or os.getenv("LLM_BASE_URL") or "").strip()
+            api_key = (payload.get("api_key") or os.getenv("LLM_API_KEY") or "").strip()
+            try:
+                models = fetch_models(base_url, api_key)
+                body = json.dumps({"ok": True, "models": models}, ensure_ascii=False)
+                return self._send(200, body.encode("utf-8"), "application/json; charset=utf-8")
+            except Exception as exc:
+                body = json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
+                return self._send(200, body.encode("utf-8"), "application/json; charset=utf-8")
 
         try:
             saved = save_config(payload)
