@@ -1,0 +1,68 @@
+"""当地美食工具。
+
+数据：data/foods.csv（城市/名称/类型/人均/区域/时段/备注）
+设计：与景点共用"区域"概念，所以能按当天行程所在区域推荐，而不是全城乱推。
+"""
+
+from __future__ import annotations
+
+from .base import Tool
+from .travel_tools import _food_rows, _num
+
+
+class SearchFood(Tool):
+    name = "search_food"
+    description = (
+        "查询当地美食：可按城市、所在区域、人均预算筛选，返回类型、人均价格与适合时段。"
+        "排每日行程时用来给午餐/晚餐配推荐。"
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "city": {"type": "string", "description": "城市名，例如 杭州"},
+            "area": {"type": "string", "description": "限定区域，例如 西湖区；留空表示全城"},
+            "max_price": {"type": "number", "description": "人均上限（元），0 或留空表示不限"},
+            "limit": {"type": "integer", "description": "最多返回条数，默认 8"},
+        },
+        "required": ["city"],
+    }
+
+    def run(self, city: str, area: str = "", max_price: float = 0, limit: int = 8) -> str:
+        rows = _food_rows(city)
+        if not rows:
+            raise ValueError(f"没有城市「{city}」的美食数据。目前支持：杭州、北京、西安、成都")
+
+        area = (area or "").strip()
+        cap = _num(max_price, 0)
+
+        hits = []
+        for r in rows:
+            if area and r["_区域"] != area:
+                continue
+            if cap and r["_人均"] > cap:
+                continue
+            hits.append(r)
+
+        if not hits:
+            raise ValueError(
+                f"{city} 没有符合条件的{'『' + area + '』' if area else ''}美食"
+                f"（人均上限 {cap or '不限'}），请放宽条件"
+            )
+
+        hits.sort(key=lambda r: r["_人均"])
+        n = max(1, min(int(limit or 8), 30))
+        hits = hits[:n]
+
+        lines = [
+            f"{city} 美食推荐（区域：{area or '全城'}，人均上限：{cap or '不限'}，共 {len(hits)} 条）",
+            "",
+            f"{'名称':<16}{'类型':<10}{'人均':>7}  {'区域':<8}时段",
+        ]
+        lines.append("-" * 60)
+        for r in hits:
+            lines.append(
+                f"{r['名称']:<16}{r['类型']:<10}{r['_人均']:>6.0f}元  {r['_区域']:<8}{r.get('时段', '')}"
+            )
+        lines.append("-" * 60)
+        lines.append("提示：人均价格是参考值，实际以门店为准。")
+        return "\n".join(lines)

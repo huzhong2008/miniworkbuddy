@@ -96,6 +96,22 @@ def estimate_transfer(a: dict, b: dict) -> dict:
     }
 
 
+def _food_rows(city: str) -> list[dict]:
+    """读取某城市的美食数据（可选文件，缺失时返回空列表）。"""
+    try:
+        rows = _read_csv("foods.csv")
+    except FileNotFoundError:
+        return []
+    result = []
+    for r in rows:
+        if r["城市"].strip() != city.strip():
+            continue
+        r["_人均"] = _num(r.get("人均"), 0)
+        r["_区域"] = (r.get("区域") or "").strip()
+        result.append(r)
+    return result
+
+
 def _notes_map() -> dict[str, str]:
     """景点名称 -> 一句话亮点（来自 data/spots_notes.csv，可选文件）。"""
     try:
@@ -581,6 +597,8 @@ class PlanItinerary(Tool):
 
         lines = [f"{city} {days} 天行程（{pace}节奏，偏好：{tags or '不限'}）", ""]
         notes = _notes_map()
+        foods = _food_rows(city)
+        used_foods: set[str] = set()
         total_ticket = 0.0
         total_transfer_cost = 0
         for i, day in enumerate(itinerary, start=1):
@@ -619,6 +637,43 @@ class PlanItinerary(Tool):
                 lines.append(f"   · {s['名称']}（{s['_minutes']} 分钟，{price_text}，{tags_text}）{suffix}")
             if len(areas) == 1:
                 lines.append(f"   理由：当日景点同属「{next(iter(areas))}」，可减少往返奔波")
+
+            # 按当天所在区域推荐两道当地美食（午餐 / 晚餐）
+            if foods:
+                day_areas_ordered = list(dict.fromkeys(s["区域"].strip() for s in day))
+
+                def pick_food(slot_kw: str):
+                    """优先级：同区且时段匹配 → 同区任意 → 时段匹配 → 任意。"""
+                    for area in day_areas_ordered:
+                        for f in foods:
+                            if (f["_区域"] == area and f["名称"] not in used_foods
+                                    and slot_kw in f.get("时段", "")):
+                                return f
+                    for area in day_areas_ordered:
+                        for f in foods:
+                            if f["_区域"] == area and f["名称"] not in used_foods:
+                                return f
+                    for f in foods:
+                        if f["名称"] not in used_foods and slot_kw in f.get("时段", ""):
+                            return f
+                    for f in foods:
+                        if f["名称"] not in used_foods:
+                            return f
+                    return None
+
+                picks = []
+                for slot in ("午餐", "晚餐"):
+                    item = pick_food(slot)
+                    if item:
+                        used_foods.add(item["名称"])
+                        picks.append((slot, item))
+
+                if picks:
+                    parts = [
+                        f"{slot}：{f['名称']}（{f['类型']}，人均 {f['_人均']:.0f} 元，{f['_区域']}）"
+                        for slot, f in picks
+                    ]
+                    lines.append("   当地美食：" + "；".join(parts))
             lines.append("")
         lines.append(f"门票合计约 {total_ticket:.0f} 元／人；未安排的景点可作备选。")
         if total_transfer_cost:
