@@ -401,15 +401,16 @@ class CompareTransport(Tool):
         if calibrated:
             lines.append(f"该线路有 {len(calibrated)} 种方式的真实参考价，已用于校准")
         lines.append("")
-        lines.append(f"{'方式':<6}{'门到门':>10}{'人均单程':>10}{'往返合计':>10}  说明")
-        lines.append("-" * 68)
+        lines.append("| 方式 | 门到门 | 人均单程 | 2 人往返 | 说明 |")
+        lines.append("| --- | --- | --- | --- | --- |")
         for op in options:
             hours = op["门到门"] / 60
             lines.append(
-                f"{op['方式']:<6}{hours:>8.1f}小时{op['人均']:>8.0f}元{op['总价'] * 2:>8.0f}元  {op['说明']}"
+                f"| {op['方式']} | 约 {hours:.1f} 小时 | {op['人均']:.0f} 元 "
+                f"| {op['总价'] * 2:.0f} 元 | {op['说明']} |"
             )
-        lines.append("-" * 68)
-        lines.append("注：上表「往返合计」= 人均单程 × 人数 × 2；调用 estimate_budget 时 transport 参数请传往返合计。")
+        lines.append("")
+        lines.append("注：「2 人往返」= 人均单程 × 人数 × 2；调用 estimate_budget 时 transport 参数请传往返合计。")
 
         # 推荐逻辑：短途优先高铁，长途优先飞机，人多且中等距离考虑自驾
         best = min(options[:2], key=lambda o: o["总价"] + o["门到门"] * 1.5)
@@ -472,25 +473,25 @@ class EstimateBudget(Tool):
         transport_total = given_transport if given_transport > 0 else 500 * people * 2
 
         rows = [
-            ("交通（往返）", transport_total),
-            ("住宿", hotel),
-            ("餐饮", meal),
-            ("市内交通", local),
-            ("门票", ticket_total),
+            ("交通（往返）", f"{people} 人往返", transport_total),
+            ("住宿", f"{rooms} 间 × {nights} 晚，{plan['hotel']} 元/间", hotel),
+            ("餐饮", f"{plan['meal']} 元/人/天", meal),
+            ("市内交通", "按行程景点间打车" if given_intra > 0 else f"{plan['local']} 元/人/天", local),
+            ("门票", f"{_num(tickets, 150):.0f} 元/人 × {people} 人", ticket_total),
         ]
-        total = sum(v for _, v in rows)
+        total = sum(v for _, _, v in rows)
 
         lines = [
             f"{days} 天 {people} 人 · {level}档预算估算",
             "",
-            f"{'项目':<12}{'金额':>12}",
-            "-" * 26,
+            "| 项目 | 计算口径 | 金额 | 占比 |",
+            "| --- | --- | --- | --- |",
         ]
-        for name, value in rows:
-            lines.append(f"{name:<12}{value:>10.0f} 元")
-        lines.append("-" * 26)
-        lines.append(f"{'合计':<12}{total:>10.0f} 元")
-        lines.append(f"{'人均':<12}{total / people:>10.0f} 元")
+        for name, basis, value in rows:
+            share = (value / total * 100) if total else 0
+            lines.append(f"| {name} | {basis} | {value:.0f} 元 | {share:.0f}% |")
+        lines.append(f"| **合计** | {days} 天 {people} 人 | **{total:.0f} 元** | 100% |")
+        lines.append(f"| 人均 | — | {total / people:.0f} 元 | — |")
         lines.append("")
         intra_text = (
             f"市内交通按行程实际估算 {local:.0f} 元（整车）"
@@ -627,24 +628,28 @@ class PlanItinerary(Tool):
             total_transfer_cost += move_cost
 
             move_text = f"，含路上约 {move_minutes} 分钟" if transfers else ""
+            lines.append(f"### Day{i}｜{'、'.join(sorted(areas))}")
             lines.append(
-                f"Day{i}（{'、'.join(sorted(areas))}，游览约 {minutes // 60} 小时{move_text} "
-                f"{'免费' if price == 0 else f'门票 {price:.0f} 元'}）"
+                f"{' · '.join(s['名称'] for s in day)}｜游览约 {minutes // 60} 小时{move_text}，"
+                f"{'门票免费' if price == 0 else f'门票 {price:.0f} 元/人'}"
             )
-            for idx, s in enumerate(day):
-                if idx > 0:
-                    t = transfers[idx - 1]
-                    lines.append(
-                        f"   ↓ {t['note']}：打车约 {t['taxi'][0]} 分钟 {t['taxi'][1]} 元／"
-                        f"地铁约 {t['metro'][0]} 分钟 {t['metro'][1]} 元/人"
-                    )
-                note = notes.get(s["名称"], "")
-                suffix = f"  —— {note}" if note else ""
+            lines.append("")
+            lines.append("| 景点 | 时长 | 门票 | 看点 | 衔接下一站 |")
+            lines.append("| --- | --- | --- | --- | --- |")
+            for spot_idx, s in enumerate(day):
                 price_text = "免费" if s["_price"] == 0 else f"{s['_price']:.0f} 元"
-                tags_text = "|".join(s["_tags"])
-                lines.append(f"   · {s['名称']}（{s['_minutes']} 分钟，{price_text}，{tags_text}）{suffix}")
+                note = notes.get(s["名称"], "") or "—"
+                if spot_idx < len(transfers):
+                    t = transfers[spot_idx]
+                    next_text = f"打车约 {t['taxi'][0]} 分钟 {t['taxi'][1]} 元"
+                else:
+                    next_text = "—"
+                lines.append(
+                    f"| {s['名称']} | {s['_minutes']} 分钟 | {price_text} | {note} | {next_text} |"
+                )
+            lines.append("")
             if len(areas) == 1:
-                lines.append(f"   理由：当日景点同属「{next(iter(areas))}」，可减少往返奔波")
+                lines.append(f"排程理由｜当日景点同属{next(iter(areas))}，可减少往返奔波。")
 
             # 美食不在每日行程里逐餐罗列，收集起来单独成节
             if foods:
@@ -676,14 +681,7 @@ class PlanItinerary(Tool):
                         used_foods.add(item["名称"])
                         picks.append((slot, item))
                 if picks:
-                    food_lines.append((
-                        i,
-                        "、".join(sorted(areas)),
-                        [
-                            f"{slot} {f['名称']}（{f['类型']}，人均 {f['_人均']:.0f} 元）"
-                            for slot, f in picks
-                        ],
-                    ))
+                    food_lines.append((i, "、".join(sorted(areas)), picks))
             lines.append("")
         lines.append(f"门票合计约 {total_ticket:.0f} 元／人；未安排的景点可作备选。")
 
@@ -708,9 +706,17 @@ class PlanItinerary(Tool):
         if food_lines:
             lines.append("")
             lines.append("## 当地美食推荐（按当天所在区域）")
-            for day_idx, area_text, parts in food_lines:
-                lines.append(f"- Day{day_idx}（{area_text}）：" + "；".join(parts))
-            lines.append("提示：以上为就近推荐，人均为参考值。成品里请把美食**单独成节**，不要塞进每日行程。")
+            lines.append("")
+            lines.append("| 区域 | 美食 | 类型 | 人均 | 建议餐次 |")
+            lines.append("| --- | --- | --- | --- | --- |")
+            for day_idx, area_text, picks in food_lines:
+                for slot, f in picks:
+                    lines.append(
+                        f"| Day{day_idx} {area_text} | {f['名称']} | {f['类型']} "
+                        f"| {f['_人均']:.0f} 元 | {slot} |"
+                    )
+            lines.append("")
+            lines.append("提示：以上为就近推荐，人均为参考值。成品里请把美食单独成节，不要塞进每日行程。")
 
         # 附带生成"行程时间轴"图，方便直接插入 Word
         chart_rel = f"output/{city}{days}日行程时间轴.png"

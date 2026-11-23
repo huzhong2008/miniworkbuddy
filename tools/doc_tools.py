@@ -18,6 +18,65 @@ from pathlib import Path
 from .base import Tool
 
 IMAGE_PATTERN = re.compile(r"^\[(?:图片|图)\s*[:：]\s*(.+?)\]\s*$")
+TABLE_ROW = re.compile(r"^\s*\|(.+)\|\s*$")
+TABLE_SEP = re.compile(r"^\s*\|[\s:\-|]+\|\s*$")
+
+
+def _set_run_font(run, ascii_name: str, east_name: str, size: float) -> None:
+    from docx.oxml.ns import qn
+    from docx.shared import Pt
+
+    run.font.name = ascii_name
+    run.font.size = Pt(size)
+    rpr = run._element.get_or_add_rPr()
+    rfonts = rpr.find(qn("w:rFonts"))
+    if rfonts is None:
+        from docx.oxml import OxmlElement
+        rfonts = OxmlElement("w:rFonts")
+        rpr.append(rfonts)
+    rfonts.set(qn("w:ascii"), ascii_name)
+    rfonts.set(qn("w:hAnsi"), ascii_name)
+    rfonts.set(qn("w:eastAsia"), east_name)
+
+
+def _shade_cell(cell, hex_fill: str) -> None:
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    tc_pr = cell._tc.get_or_add_tcPr()
+    shd = OxmlElement("w:shd")
+    shd.set(qn("w:fill"), hex_fill)
+    tc_pr.append(shd)
+
+
+def _add_table(doc, rows: list[list[str]]) -> None:
+    """把 Markdown 表格渲染成 Word 表格：表头浅底加粗，正文小一号。"""
+    from docx.shared import Pt
+
+    cols = max(len(r) for r in rows)
+    table = doc.add_table(rows=len(rows), cols=cols)
+    table.style = "Table Grid"
+    table.autofit = True
+
+    for ri, row in enumerate(rows):
+        for ci in range(cols):
+            cell = table.cell(ri, ci)
+            cell.text = (row[ci] if ci < len(row) else "").strip()
+            for para in cell.paragraphs:
+                para.paragraph_format.space_before = Pt(1)
+                para.paragraph_format.space_after = Pt(1)
+                para.paragraph_format.line_spacing = 1.15
+                for run in para.runs:
+                    if ri == 0:
+                        _set_run_font(run, "微软雅黑", "微软雅黑", 9)
+                        run.font.bold = True
+                    else:
+                        _set_run_font(run, "Calibri", "宋体", 9)
+            if ri == 0:
+                _shade_cell(cell, "EEF2FF")
+
+    # 表后留一点空隙
+    doc.add_paragraph()
 
 
 def _set_style_font(style, ascii_name: str, east_name: str, size: float | None = None,
@@ -115,12 +174,22 @@ class ExportDocx(Tool):
 
         images_added = 0
         missing: list[str] = []
+        tables_added = 0
 
-        for raw_line in sections.split("\n"):
-            line = raw_line.rstrip()
+        lines = sections.split("\n")
+        # 去掉与文档标题重复的首行，避免标题出现两次
+        first_idx = next((i for i, ln in enumerate(lines) if ln.strip()), None)
+        if first_idx is not None and lines[first_idx].strip().rstrip("：:") == title.strip():
+            lines.pop(first_idx)
+
+        idx = 0
+        while idx < len(lines):
+            line = lines[idx].rstrip()
             if not line.strip():
+                idx += 1
                 continue
 
+            # ① 图片占位
             match = IMAGE_PATTERN.match(line.strip())
             if match:
                 path_text = match.group(1).strip().strip('"').strip("'")
@@ -135,8 +204,24 @@ class ExportDocx(Tool):
                 else:
                     doc.add_paragraph(f"[图片未找到：{path_text}]")
                     missing.append(path_text)
+                idx += 1
                 continue
 
+            # ② Markdown 表格块：连续以 | 开头的行
+            if TABLE_ROW.match(line):
+                block: list[list[str]] = []
+                while idx < len(lines) and TABLE_ROW.match(lines[idx]):
+                    row_line = lines[idx].strip()
+                    if not TABLE_SEP.match(row_line):
+                        cells = [c.strip() for c in row_line.strip("|").split("|")]
+                        block.append(cells)
+                    idx += 1
+                if block:
+                    _add_table(doc, block)
+                    tables_added += 1
+                continue
+
+            # ③ 标题与段落
             if line.startswith("#### "):
                 doc.add_heading(line[5:].strip(), level=3)
             elif line.startswith("### "):
@@ -149,12 +234,15 @@ class ExportDocx(Tool):
                 doc.add_paragraph(line[2:].strip(), style="List Bullet")
             else:
                 doc.add_paragraph(line.strip())
+            idx += 1
 
         doc.save(target)
 
         parts = [f"已生成 Word 文档：{out}（{target.stat().st_size} 字节）"]
         if images_added:
             parts.append(f"插入图片 {images_added} 张")
+        if tables_added:
+            parts.append(f"生成表格 {tables_added} 张")
         if missing:
             parts.append(f"有 {len(missing)} 张图片未找到：" + "、".join(missing))
         return "；".join(parts)

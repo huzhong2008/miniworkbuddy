@@ -56,13 +56,14 @@ class SearchFood(Tool):
         lines = [
             f"{city} 美食推荐（区域：{area or '全城'}，人均上限：{cap or '不限'}，共 {len(hits)} 条）",
             "",
-            f"{'名称':<16}{'类型':<10}{'人均':>7}  {'区域':<8}时段",
+            "| 美食 | 类型 | 人均 | 建议餐次 | 区域 |",
+            "| --- | --- | --- | --- | --- |",
         ]
-        lines.append("-" * 60)
         for r in hits:
             lines.append(
-                f"{r['名称']:<16}{r['类型']:<10}{r['_人均']:>6.0f}元  {r['_区域']:<8}{r.get('时段', '')}"
+                f"| {r['名称']} | {r['类型']} | {r['_人均']:.0f} 元 "
+                f"| {r.get('时段', '')} | {r['_区域']} |"
             )
-        lines.append("-" * 60)
+        lines.append("")
         lines.append("提示：人均价格是参考值，实际以门店为准。")
         return "\n".join(lines)
