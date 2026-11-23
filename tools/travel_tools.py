@@ -289,6 +289,13 @@ class SearchSpots(Tool):
         total_ticket = sum(r["_price"] for r in picked)
         lines.append("-" * 62)
         lines.append(f"以上景点门票合计 {total_ticket:.0f} 元／人，总游览时长 {sum(r['_minutes'] for r in picked)} 分钟")
+        conf = {"已核": 0, "参考": 0, "待填": 0}
+        for r in picked:
+            conf[r.get("置信度") or "参考"] = conf.get(r.get("置信度") or "参考", 0) + 1
+        lines.append(
+            f"门票置信度：已核 {conf['已核']}｜参考 {conf['参考']}｜待填 {conf['待填']}"
+            "（参考/待填为估算值，实际以景区公布为准）"
+        )
         return "\n".join(lines)
 
 
@@ -676,6 +683,19 @@ class PlanItinerary(Tool):
                     lines.append("   当地美食：" + "；".join(parts))
             lines.append("")
         lines.append(f"门票合计约 {total_ticket:.0f} 元／人；未安排的景点可作备选。")
+
+        # 门票置信度汇总：让成品能如实标注哪些价格是估算的
+        used_spots = [s for day in itinerary for s in day]
+        conf = {"已核": 0, "参考": 0, "待填": 0}
+        for s in used_spots:
+            key = s.get("置信度") or "参考"
+            conf[key] = conf.get(key, 0) + 1
+        if used_spots:
+            lines.append(
+                f"门票置信度（本次行程涉及 {len(used_spots)} 个景点）："
+                f"已核 {conf['已核']}｜参考 {conf['参考']}｜待填 {conf['待填']}。"
+                "请在成品里注明「参考/待填的价格为估算，实际以景区公布为准」。"
+            )
         if total_transfer_cost:
             lines.append(
                 f"景点间市内交通（按打车估算，整车）：约 {total_transfer_cost:.0f} 元；"
