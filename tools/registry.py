@@ -20,12 +20,14 @@ from .travel_tools import (
     PlanItinerary,
     SearchSpots,
 )
+from .weather_tools import GetWeather
 
 _TOOL_LIST: list[Tool] = [
     SearchSpots(),
     CompareTransport(),
     EstimateBudget(),
     PlanItinerary(),
+    GetWeather(),
     BudgetChart(),
     MakeChart(),
     ExportDocx(),

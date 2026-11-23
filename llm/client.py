@@ -78,6 +78,9 @@ class MockLLM:
             call(2, "compare_transport", {
                 "origin": "上海", "destination": "杭州", "people": 2,
             }),
+            call(7, "get_weather", {
+                "city": "杭州", "days": 3,
+            }),
             call(3, "plan_itinerary", {
                 "city": "杭州", "days": 3, "pace": "舒适", "tags": "自然|人文",
             }),
@@ -108,6 +111,7 @@ class MockLLM:
                     "- 交通 292 + 住宿 800 + 餐饮 900 + 市内交通 300 + 门票 220 ≈ 2512 元，人均约 1256 元\n"
                     "[图片:output/budget.png]\n"
                     "## 注意事项\n"
+                    "- 未来 3 天杭州以阴雨为主，降水概率较高，建议带伞并穿防水鞋。\n"
                     "- 票价与预算为参考估算，实际以购票平台为准；灵隐寺等热门景点需提前预约。"
                 ),
                 "out": "output/杭州3日行程-Mock.docx",
