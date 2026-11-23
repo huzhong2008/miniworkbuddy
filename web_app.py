@@ -226,6 +226,16 @@ PAGE = """
     padding:9px 16px;border:1px solid var(--line);background:#fff;border-radius:9px;
     font:inherit;font-size:13px;cursor:pointer;color:#475569;
   }
+  .presets{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:16px}
+  .preset{
+    text-align:left;padding:9px 11px;border:1.5px solid var(--line);border-radius:9px;
+    background:#fff;cursor:pointer;font:inherit;transition:all .15s;
+  }
+  .preset:hover{border-color:#bfdbfe;background:#f8fbff}
+  .preset.active{border-color:var(--accent);background:#eff6ff;box-shadow:0 0 0 2px #dbeafe}
+  .preset .p-name{font-size:13px;font-weight:600;color:#1f2937}
+  .preset .p-desc{font-size:11px;color:#8291a6;margin-top:2px}
+  .preset.active .p-name{color:var(--accent)}
   .empty{color:#94a3b8;font-size:14px;padding:8px 0}
   .step{position:relative;padding:0 0 20px 34px}
   .step:before{content:"";position:absolute;left:11px;top:26px;bottom:2px;width:2px;background:var(--line)}
@@ -314,6 +324,8 @@ PAGE = """
       <div class="dlg-title">选择大模型</div>
       <div class="dlg-hint" id="cfgHint">正在读取当前配置…</div>
 
+      <div class="presets" id="cfgPresets"></div>
+
       <label class="fld">
         <span>API Key</span>
         <input id="cfgKey" type="password" placeholder="sk-..." autocomplete="off">
@@ -354,6 +366,16 @@ const detailCard = document.getElementById('detailCard');
 const detailSummary = document.getElementById('detailSummary');
 let stepCount = 0;
 
+/* ---------------- 选择大模型 ---------------- */
+const MODEL_PRESETS = [
+  { name: 'DeepSeek', desc: '便宜、中文好，推荐', base: 'https://api.deepseek.com', model: 'deepseek-chat', key: 'sk-...' },
+  { name: '通义千问', desc: '阿里云 DashScope', base: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus', key: 'sk-...' },
+  { name: '智谱 GLM', desc: 'glm-4-flash 有免费额度', base: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash', key: '填写智谱的 key' },
+  { name: 'Moonshot Kimi', desc: '长上下文', base: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k', key: 'sk-...' },
+  { name: 'OpenAI', desc: '需要海外网络', base: 'https://api.openai.com/v1', model: 'gpt-4o-mini', key: 'sk-...' },
+  { name: '本地 Ollama', desc: '不联网、不花钱，需先装 Ollama', base: 'http://localhost:11434/v1', model: 'qwen2.5:7b', key: '本地模型不需要，随便填 ollama' }
+];
+
 /* ---------------- 设置 API Key ---------------- */
 const cfgBtn = document.getElementById('cfgBtn');
 const cfgMask = document.getElementById('cfgMask');
@@ -370,6 +392,7 @@ function openConfig() {
   cfgMsg.className = 'dlg-msg';
   cfgKey.value = '';
   cfgHint.textContent = '正在读取当前配置…';
+  renderPresets(null);
   cfgMask.style.display = 'flex';
   fetch('/config').then(function (r) { return r.json(); }).then(function (d) {
     cfgKey.placeholder = d.has_key ? ('已设置 ' + d.key_hint + '，留空则不修改') : 'sk-...';
@@ -378,8 +401,44 @@ function openConfig() {
     cfgHint.textContent = d.has_key
       ? '已配置 Key，可以取消勾选「离线模式」使用真模型。'
       : '尚未设置 Key，当前只能用离线模式（写死的演示剧本）。';
+    renderPresets(d.base_url || '');
   }).catch(function () {
-    cfgHint.textContent = '读取配置失败，但仍然可以填入并保存。';
+    cfgHint.textContent = '读取配置失败，但仍然可以选择并保存。';
+    renderPresets(null);
+  });
+}
+
+function renderPresets(currentBase) {
+  const box = document.getElementById('cfgPresets');
+  box.innerHTML = '';
+  const norm = function (s) {
+    let t = (s || '').trim().toLowerCase();
+    while (t.length && t.charAt(t.length - 1) === '/') { t = t.slice(0, -1); }
+    return t;
+  };
+  MODEL_PRESETS.forEach(function (p) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'preset' + (norm(currentBase) && norm(currentBase) === norm(p.base) ? ' active' : '');
+    const name = document.createElement('div');
+    name.className = 'p-name';
+    name.textContent = p.name;
+    const desc = document.createElement('div');
+    desc.className = 'p-desc';
+    desc.textContent = p.desc;
+    btn.appendChild(name);
+    btn.appendChild(desc);
+    btn.onclick = function () {
+      cfgBase.value = p.base;
+      cfgModel.value = p.model;
+      cfgKey.placeholder = p.key;
+      const all = box.querySelectorAll('.preset');
+      for (let i = 0; i < all.length; i++) { all[i].classList.remove('active'); }
+      btn.classList.add('active');
+      cfgMsg.className = 'dlg-msg';
+      cfgMsg.textContent = '已选择 ' + p.name + '，填入 Key 后点保存即可。';
+    };
+    box.appendChild(btn);
   });
 }
 
