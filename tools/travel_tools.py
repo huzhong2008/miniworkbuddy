@@ -70,6 +70,15 @@ def _split_tags(text: str) -> list[str]:
     return [t.strip() for t in str(text).replace("|", ",").replace("、", ",").split(",") if t.strip()]
 
 
+def _notes_map() -> dict[str, str]:
+    """景点名称 -> 一句话亮点（来自 data/spots_notes.csv，可选文件）。"""
+    try:
+        rows = _read_csv("spots_notes.csv")
+    except FileNotFoundError:
+        return {}
+    return {r["名称"].strip(): (r.get("亮点") or "").strip() for r in rows if r.get("名称")}
+
+
 def estimate_route(origin: str, destination: str) -> dict:
     """估算两城之间的里程与高铁参考价（供自检工具复核用）。
 
@@ -529,6 +538,7 @@ class PlanItinerary(Tool):
                     break
 
         lines = [f"{city} {days} 天行程（{pace}节奏，偏好：{tags or '不限'}）", ""]
+        notes = _notes_map()
         total_ticket = 0.0
         for i, day in enumerate(itinerary, start=1):
             if not day:
@@ -542,7 +552,9 @@ class PlanItinerary(Tool):
             for s in day:
                 price_text = "免费" if s["_price"] == 0 else f"{s['_price']:.0f} 元"
                 tags_text = "|".join(s["_tags"])
-                lines.append(f"   · {s['名称']}（{s['_minutes']} 分钟，{price_text}，{tags_text}）")
+                note = notes.get(s["名称"], "")
+                suffix = f"  —— {note}" if note else ""
+                lines.append(f"   · {s['名称']}（{s['_minutes']} 分钟，{price_text}，{tags_text}）{suffix}")
             if len(areas) == 1:
                 lines.append(f"   理由：当日景点同属「{next(iter(areas))}」，可减少往返奔波")
             lines.append("")

@@ -22,6 +22,7 @@ from .travel_tools import (
 )
 from .weather_tools import GetWeather
 from .verify_tools import VerifyPlan
+from .notes_tools import SearchNotes
 
 _TOOL_LIST: list[Tool] = [
     SearchSpots(),
@@ -29,6 +30,7 @@ _TOOL_LIST: list[Tool] = [
     EstimateBudget(),
     PlanItinerary(),
     GetWeather(),
+    SearchNotes(),
     BudgetChart(),
     MakeChart(),
     VerifyPlan(),
