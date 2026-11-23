@@ -70,6 +70,32 @@ def _split_tags(text: str) -> list[str]:
     return [t.strip() for t in str(text).replace("|", ",").replace("、", ",").split(",") if t.strip()]
 
 
+def estimate_transfer(a: dict, b: dict) -> dict:
+    """估算两个景点之间的交通方式、耗时与费用（按一次打车 / 一张地铁票算）。
+
+    没有景点级经纬度，所以用"是否同区"作为距离代理：
+      同区 → 步行或短途打车
+      跨区 → 地铁或打车
+    这是有意的简化：数据规模不值得为每个景点维护坐标。
+    """
+    same_area = a["区域"].strip() == b["区域"].strip()
+    if same_area:
+        return {
+            "same_area": True,
+            "walk": 12,
+            "metro": (18, 3),
+            "taxi": (10, 15),
+            "note": "同区，步行可达或短途打车",
+        }
+    return {
+        "same_area": False,
+        "walk": None,
+        "metro": (35, 5),
+        "taxi": (25, 35),
+        "note": "跨区，建议地铁或打车",
+    }
+
+
 def _notes_map() -> dict[str, str]:
     """景点名称 -> 一句话亮点（来自 data/spots_notes.csv，可选文件）。"""
     try:
@@ -147,6 +173,12 @@ def draw_timeline(city: str, itinerary: list[list[dict]], out: Path) -> str:
         cursor = start_minute
         for si, spot in enumerate(day):
             duration = spot["_minutes"]
+            if si > 0:
+                # 用真实的景点间转移时间，而不是固定间隔
+                gap = estimate_transfer(day[si - 1], spot)["taxi"][0]
+            else:
+                gap = 0
+            cursor += gap
             ax.barh(y, duration, left=cursor, height=0.52,
                     color=colors[si % len(colors)], edgecolor="white", linewidth=1.2)
             if duration >= 75:
@@ -155,10 +187,10 @@ def draw_timeline(city: str, itinerary: list[list[dict]], out: Path) -> str:
             else:
                 ax.text(cursor + duration / 2, y + 0.30, spot["名称"], ha="center", va="bottom",
                         color="#334155", fontsize=8)
-            cursor += duration + gap
+            cursor += duration
         max_end = max(max_end, cursor)
         if day:
-            ax.text(cursor - gap + 4, y, f"结束 {_clock(cursor - gap)}", va="center",
+            ax.text(cursor + 4, y, f"结束 {_clock(cursor)}", va="center",
                     fontsize=8, color="#64748b")
 
     ax.set_yticks([len(itinerary) - 1 - i for i in range(len(itinerary))])
@@ -385,6 +417,10 @@ class EstimateBudget(Tool):
             "level": {"type": "string", "description": "档次：经济 / 舒适 / 高档，默认 舒适"},
             "transport": {"type": "number", "description": "往返大交通总额（元），不填按 500/人 计"},
             "tickets": {"type": "number", "description": "门票总额（元／人），不填按 150/人 计"},
+            "intra_city": {
+                "type": "number",
+                "description": "市内交通总额（元，整车）。传 plan_itinerary 返回的「景点间市内交通」，不填则按档次固定值估算",
+            },
         },
         "required": ["days"],
     }
@@ -396,7 +432,7 @@ class EstimateBudget(Tool):
     }
 
     def run(self, days: int, people: int = 2, level: str = "舒适",
-            transport: float = 0, tickets: float = 0) -> str:
+            transport: float = 0, tickets: float = 0, intra_city: float = 0) -> str:
         days = max(1, int(_num(days, 3)))
         people = max(1, int(_num(people, 2)))
         plan = self.LEVELS.get(str(level).strip(), self.LEVELS["舒适"])
@@ -405,7 +441,8 @@ class EstimateBudget(Tool):
 
         hotel = plan["hotel"] * rooms * nights
         meal = plan["meal"] * people * days
-        local = plan["local"] * people * days
+        given_intra = _num(intra_city, 0)
+        local = given_intra if given_intra > 0 else plan["local"] * people * days
         ticket_total = _num(tickets, 150) * people
         # transport 传的是"往返总额"；没传就按 500 元/人·单程 估算往返
         given_transport = _num(transport, 0)
@@ -432,9 +469,14 @@ class EstimateBudget(Tool):
         lines.append(f"{'合计':<12}{total:>10.0f} 元")
         lines.append(f"{'人均':<12}{total / people:>10.0f} 元")
         lines.append("")
+        intra_text = (
+            f"市内交通按行程实际估算 {local:.0f} 元（整车）"
+            if given_intra > 0
+            else f"市内交通 {plan['local']} 元/人/天"
+        )
         lines.append(
             f"说明：住宿按 {rooms} 间×{nights} 晚、{plan['hotel']} 元/间估算；"
-            f"餐饮 {plan['meal']} 元/人/天；市内交通 {plan['local']} 元/人/天。"
+            f"餐饮 {plan['meal']} 元/人/天；{intra_text}。"
         )
         lines.append("以上为估算值，实际以预订价格为准。")
         return "\n".join(lines)
@@ -540,6 +582,7 @@ class PlanItinerary(Tool):
         lines = [f"{city} {days} 天行程（{pace}节奏，偏好：{tags or '不限'}）", ""]
         notes = _notes_map()
         total_ticket = 0.0
+        total_transfer_cost = 0
         for i, day in enumerate(itinerary, start=1):
             if not day:
                 lines.append(f"Day{i}：暂无可安排景点（景点数不足）")
@@ -548,17 +591,41 @@ class PlanItinerary(Tool):
             minutes = sum(s["_minutes"] for s in day)
             price = sum(s["_price"] for s in day)
             total_ticket += price
-            lines.append(f"Day{i}（{'、'.join(sorted(areas))}，约 {minutes // 60} 小时 {'免费' if price == 0 else f'门票 {price:.0f} 元'}）")
-            for s in day:
-                price_text = "免费" if s["_price"] == 0 else f"{s['_price']:.0f} 元"
-                tags_text = "|".join(s["_tags"])
+
+            # 先算当天景点之间的转移
+            transfers = []
+            for idx in range(1, len(day)):
+                transfers.append(estimate_transfer(day[idx - 1], day[idx]))
+            move_minutes = sum(t["taxi"][0] for t in transfers)
+            move_cost = sum(t["taxi"][1] for t in transfers)
+            total_transfer_cost += move_cost
+
+            move_text = f"，含路上约 {move_minutes} 分钟" if transfers else ""
+            lines.append(
+                f"Day{i}（{'、'.join(sorted(areas))}，游览约 {minutes // 60} 小时{move_text} "
+                f"{'免费' if price == 0 else f'门票 {price:.0f} 元'}）"
+            )
+            for idx, s in enumerate(day):
+                if idx > 0:
+                    t = transfers[idx - 1]
+                    lines.append(
+                        f"   ↓ {t['note']}：打车约 {t['taxi'][0]} 分钟 {t['taxi'][1]} 元／"
+                        f"地铁约 {t['metro'][0]} 分钟 {t['metro'][1]} 元/人"
+                    )
                 note = notes.get(s["名称"], "")
                 suffix = f"  —— {note}" if note else ""
+                price_text = "免费" if s["_price"] == 0 else f"{s['_price']:.0f} 元"
+                tags_text = "|".join(s["_tags"])
                 lines.append(f"   · {s['名称']}（{s['_minutes']} 分钟，{price_text}，{tags_text}）{suffix}")
             if len(areas) == 1:
                 lines.append(f"   理由：当日景点同属「{next(iter(areas))}」，可减少往返奔波")
             lines.append("")
         lines.append(f"门票合计约 {total_ticket:.0f} 元／人；未安排的景点可作备选。")
+        if total_transfer_cost:
+            lines.append(
+                f"景点间市内交通（按打车估算，整车）：约 {total_transfer_cost:.0f} 元；"
+                f"调用 estimate_budget 时把 {total_transfer_cost:.0f} 传给 intra_city。"
+            )
 
         # 附带生成"行程时间轴"图，方便直接插入 Word
         chart_rel = f"output/{city}{days}日行程时间轴.png"

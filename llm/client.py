@@ -85,7 +85,8 @@ class MockLLM:
                 "city": "杭州", "days": 3, "pace": "舒适", "tags": "自然|人文",
             }),
             call(4, "estimate_budget", {
-                "days": 3, "people": 2, "level": "舒适", "transport": 292, "tickets": 110,
+                "days": 3, "people": 2, "level": "舒适",
+                "transport": 292, "tickets": 110, "intra_city": 90,
             }),
             call(5, "make_budget_chart", {
                 "categories": "交通,住宿,餐饮,市内交通,门票",
