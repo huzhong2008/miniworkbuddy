@@ -29,10 +29,72 @@ from tools.registry import TOOLS
 
 ROOT = Path(__file__).resolve().parent
 OUTPUT = ROOT / "output"
+ENV_FILE = ROOT / ".env"
 PORT = 8000
 
 # 模块加载时刻：用来判断"服务里跑的是不是最新代码"
 MODULE_LOADED_AT = time.time()
+
+
+def config_status() -> dict:
+    """返回当前模型配置（key 只回显首尾几位，不返回明文）。"""
+    import os
+    key = os.getenv("LLM_API_KEY", "").strip()
+    configured = bool(key) and "REPLACE" not in key
+    return {
+        "has_key": configured,
+        "key_hint": (key[:6] + "…" + key[-4:]) if configured and len(key) > 12 else "",
+        "base_url": os.getenv("LLM_BASE_URL", "https://api.deepseek.com"),
+        "model": os.getenv("LLM_MODEL", "deepseek-chat"),
+        "env_file": str(ENV_FILE),
+    }
+
+
+def save_config(payload: dict) -> list[str]:
+    """把 key / base_url / model 写入 .env，并立刻更新进程内环境变量。
+
+    这样不需要重启服务——每次执行任务都会重新读取 os.environ。
+    """
+    import os
+
+    updates: dict[str, str] = {}
+    api_key = (payload.get("api_key") or "").strip()
+    if api_key:
+        if not api_key.startswith("sk-") and "REPLACE" in api_key:
+            raise ValueError("这不是有效的 key，请粘贴完整的 sk- 开头的字符串")
+        updates["LLM_API_KEY"] = api_key
+    for field, env_name in (("base_url", "LLM_BASE_URL"), ("model", "LLM_MODEL")):
+        value = (payload.get(field) or "").strip()
+        if value:
+            updates[env_name] = value
+
+    if not updates:
+        raise ValueError("没有需要保存的内容")
+
+    lines: list[str] = []
+    if ENV_FILE.exists():
+        lines = ENV_FILE.read_text(encoding="utf-8").splitlines()
+
+    written: set[str] = set()
+    out: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if "=" in stripped and not stripped.startswith("#"):
+            key = stripped.split("=", 1)[0].strip()
+            if key in updates:
+                out.append(f"{key}={updates[key]}")
+                written.add(key)
+                continue
+        out.append(line)
+    for key, value in updates.items():
+        if key not in written:
+            out.append(f"{key}={value}")
+
+    ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
+    ENV_FILE.write_text("\n".join(out) + "\n", encoding="utf-8")
+    for key, value in updates.items():
+        os.environ[key] = value
+    return sorted(updates)
 
 
 def load_env(path: Path = ROOT / ".env") -> None:
@@ -133,6 +195,37 @@ PAGE = """
   details#detailCard[open] summary:before{content:"▾ "}
   details#detailCard summary:hover{color:#2563eb}
   #log{margin-top:14px}
+  .cfg-btn{
+    margin-left:auto;font:inherit;font-size:13px;color:#475569;background:#fff;
+    border:1px solid var(--line);border-radius:9px;padding:7px 13px;cursor:pointer;
+    transition:border-color .15s,color .15s;
+  }
+  .cfg-btn:hover{border-color:var(--accent);color:var(--accent)}
+  .mask{
+    display:none;position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:50;
+    align-items:center;justify-content:center;padding:20px;
+  }
+  .dialog{
+    background:#fff;border-radius:14px;width:100%;max-width:460px;padding:22px;
+    box-shadow:0 20px 50px rgba(15,23,42,.28);
+  }
+  .dlg-title{font-size:17px;font-weight:700;margin-bottom:6px}
+  .dlg-hint{font-size:13px;color:#64748b;margin-bottom:16px;line-height:1.6}
+  .fld{display:block;margin-bottom:12px}
+  .fld span{display:block;font-size:12px;color:#475569;margin-bottom:4px}
+  .fld input{
+    width:100%;padding:9px 11px;border:1px solid var(--line);border-radius:8px;
+    font:inherit;font-size:13px;color:var(--text);
+  }
+  .fld input:focus{outline:2px solid #dbeafe;border-color:var(--accent)}
+  .dlg-msg{font-size:13px;min-height:20px;margin:6px 0 2px}
+  .dlg-msg.ok{color:#15803d}
+  .dlg-msg.err{color:#dc2626}
+  .dlg-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:10px}
+  .btn-ghost{
+    padding:9px 16px;border:1px solid var(--line);background:#fff;border-radius:9px;
+    font:inherit;font-size:13px;cursor:pointer;color:#475569;
+  }
   .empty{color:#94a3b8;font-size:14px;padding:8px 0}
   .step{position:relative;padding:0 0 20px 34px}
   .step:before{content:"";position:absolute;left:11px;top:26px;bottom:2px;width:2px;background:var(--line)}
@@ -178,6 +271,7 @@ PAGE = """
       <h1>MiniWorkBuddy</h1>
       <p class="sub">一句话 → 自动拆步骤 → 调用工具 → 交出一份可执行的行程方案</p>
     </div>
+    <button id="cfgBtn" class="cfg-btn">⚙ 设置</button>
   </header>
 
   <div class="caps">
@@ -214,6 +308,32 @@ PAGE = """
     <summary id="detailSummary">执行过程</summary>
     <div id="log"><div class="empty">执行过程会实时显示在这里。点「开始执行」试试。</div></div>
   </details>
+
+  <div class="mask" id="cfgMask">
+    <div class="dialog">
+      <div class="dlg-title">设置大模型 API Key</div>
+      <div class="dlg-hint" id="cfgHint">正在读取当前配置…</div>
+
+      <label class="fld">
+        <span>API Key</span>
+        <input id="cfgKey" type="password" placeholder="sk-..." autocomplete="off">
+      </label>
+      <label class="fld">
+        <span>接口地址</span>
+        <input id="cfgBase" placeholder="https://api.deepseek.com">
+      </label>
+      <label class="fld">
+        <span>模型名</span>
+        <input id="cfgModel" placeholder="deepseek-chat">
+      </label>
+
+      <div class="dlg-msg" id="cfgMsg"></div>
+      <div class="dlg-actions">
+        <button class="btn-ghost" id="cfgCancel">取消</button>
+        <button class="primary" id="cfgSave">保存</button>
+      </div>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -233,6 +353,74 @@ const resultBody = document.getElementById('resultBody');
 const detailCard = document.getElementById('detailCard');
 const detailSummary = document.getElementById('detailSummary');
 let stepCount = 0;
+
+/* ---------------- 设置 API Key ---------------- */
+const cfgBtn = document.getElementById('cfgBtn');
+const cfgMask = document.getElementById('cfgMask');
+const cfgKey = document.getElementById('cfgKey');
+const cfgBase = document.getElementById('cfgBase');
+const cfgModel = document.getElementById('cfgModel');
+const cfgHint = document.getElementById('cfgHint');
+const cfgMsg = document.getElementById('cfgMsg');
+const cfgSave = document.getElementById('cfgSave');
+const cfgCancel = document.getElementById('cfgCancel');
+
+function openConfig() {
+  cfgMsg.textContent = '';
+  cfgMsg.className = 'dlg-msg';
+  cfgKey.value = '';
+  cfgHint.textContent = '正在读取当前配置…';
+  cfgMask.style.display = 'flex';
+  fetch('/config').then(function (r) { return r.json(); }).then(function (d) {
+    cfgKey.placeholder = d.has_key ? ('已设置 ' + d.key_hint + '，留空则不修改') : 'sk-...';
+    cfgBase.value = d.base_url || '';
+    cfgModel.value = d.model || '';
+    cfgHint.textContent = d.has_key
+      ? '已配置 Key，可以取消勾选「离线模式」使用真模型。'
+      : '尚未设置 Key，当前只能用离线模式（写死的演示剧本）。';
+  }).catch(function () {
+    cfgHint.textContent = '读取配置失败，但仍然可以填入并保存。';
+  });
+}
+
+function closeConfig() { cfgMask.style.display = 'none'; }
+
+cfgBtn.onclick = openConfig;
+cfgCancel.onclick = closeConfig;
+cfgMask.onclick = function (e) { if (e.target === cfgMask) { closeConfig(); } };
+
+cfgSave.onclick = function () {
+  cfgSave.disabled = true;
+  cfgMsg.className = 'dlg-msg';
+  cfgMsg.textContent = '保存中…';
+  fetch('/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      api_key: cfgKey.value.trim(),
+      base_url: cfgBase.value.trim(),
+      model: cfgModel.value.trim()
+    })
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    if (d.ok) {
+      cfgMsg.className = 'dlg-msg ok';
+      cfgMsg.textContent = '已保存并立即生效：取消勾选「离线模式」再执行即可。';
+      if (d.status && d.status.has_key) {
+        cfgKey.value = '';
+        cfgKey.placeholder = '已设置 ' + d.status.key_hint + '，留空则不修改';
+        cfgHint.textContent = '已配置 Key，可以取消勾选「离线模式」使用真模型。';
+      }
+    } else {
+      cfgMsg.className = 'dlg-msg err';
+      cfgMsg.textContent = d.error || '保存失败';
+    }
+  }).catch(function (e) {
+    cfgMsg.className = 'dlg-msg err';
+    cfgMsg.textContent = '网络错误：' + e;
+  }).finally(function () {
+    cfgSave.disabled = false;
+  });
+};
 const btn = document.getElementById('run');
 const mock = document.getElementById('mock');
 const timerEl = document.getElementById('timer');
@@ -495,6 +683,10 @@ class Handler(BaseHTTPRequestHandler):
             }, ensure_ascii=False).encode("utf-8")
             return self._send(200, body, "application/json; charset=utf-8")
 
+        if path == "/config":
+            body = json.dumps(config_status(), ensure_ascii=False).encode("utf-8")
+            return self._send(200, body, "application/json; charset=utf-8")
+
         if path.startswith("/output/"):
             name = unquote(path[len("/output/"):])
             target = (OUTPUT / name).resolve()
@@ -507,6 +699,28 @@ class Handler(BaseHTTPRequestHandler):
             return self._run(parse_qs(parsed.query))
 
         return self._send(404, b"not found")
+
+    def do_POST(self):
+        """接收界面上的「设置 API Key」。"""
+        parsed = urlparse(self.path)
+        if parsed.path != "/config":
+            return self._send(404, b"not found")
+
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+            payload = json.loads(raw or "{}")
+        except Exception as exc:
+            body = json.dumps({"ok": False, "error": f"请求格式错误：{exc}"}, ensure_ascii=False)
+            return self._send(400, body.encode("utf-8"), "application/json; charset=utf-8")
+
+        try:
+            saved = save_config(payload)
+            body = json.dumps({"ok": True, "saved": saved, "status": config_status()}, ensure_ascii=False)
+            return self._send(200, body.encode("utf-8"), "application/json; charset=utf-8")
+        except Exception as exc:
+            body = json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+            return self._send(400, body.encode("utf-8"), "application/json; charset=utf-8")
 
     def _run(self, query: dict):
         task = (query.get("task") or ["上海出发，杭州3天，两个人，预算3000"])[0]

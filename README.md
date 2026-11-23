@@ -14,7 +14,9 @@ pip install -r requirements.txt
 # 2. 不花钱、不联网，先验证主循环（Mock 模式）
 python app.py --mock
 
-# 3. 接真实大模型
+# 3. 接真实大模型（两种方式任选）
+#    方式一：界面上点右上角「⚙ 设置」，粘贴 key 后保存，立即生效
+#    方式二：命令行复制模板，编辑 .env
 copy .env.example .env      # 编辑 .env，填入 LLM_API_KEY
 python app.py "上海出发，杭州3天，两个人，预算3000，喜欢自然和人文"
 
