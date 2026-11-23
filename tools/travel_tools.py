@@ -15,7 +15,11 @@ from __future__ import annotations
 import csv
 import json
 import math
+import time
+import urllib.parse
+import urllib.request
 from collections import defaultdict
+from datetime import date as _date, datetime, timedelta
 from pathlib import Path
 
 from .base import Tool
@@ -167,6 +171,321 @@ def estimate_route(origin: str, destination: str) -> dict:
     return {"km": km, "price": price, "minutes": minutes}
 
 
+# ---------------------------------------------------------------- 12306 实时票价
+#
+# 设计原则与 weather_tools 一致：联网失败绝不中断流程。
+# 查不到就用 estimate_route() 的估算兜底，并在输出里说明为什么用了估算。
+#
+# 数据来源：12306 公开查询接口（无需登录、无需 API key）
+#   接口返回「分」，如 ze_price="00870" 表示二等座 87 元，所以要除以 10。
+#   预售期 14 天，超出范围接口返回空数组。
+
+RAIL_API = "https://kyfw.12306.cn/otn/leftTicketPrice/queryAllPublicPrice"
+RAIL_TIMEOUT = 8
+RAIL_PRESALE_DAYS = 14
+
+# 座席中文名 -> 接口字段名
+SEAT_FIELDS = {
+    "商务座": "swz_price",
+    "一等座": "zy_price",
+    "二等座": "ze_price",
+    "软卧": "rw_price",
+    "硬卧": "yw_price",
+    "硬座": "yz_price",
+}
+
+RAIL_CACHE_DIR = OUTPUT_DIR / "cache"
+RAIL_CACHE_TTL = 6 * 3600  # 票价 6 小时内不重复查
+
+
+def _rail_station_code(city: str) -> str:
+    """城市名 -> 12306 车站码。查 cities.csv 的「车站码」列。"""
+    name = str(city or "").strip()
+    for r in _read_csv("cities.csv"):
+        if r["城市"].strip() == name:
+            code = (r.get("车站码") or "").strip()
+            if not code:
+                raise ValueError(f"城市「{name}」缺少车站码，请补 data/cities.csv")
+            return code
+    cities = [r["城市"].strip() for r in _read_csv("cities.csv")]
+    raise ValueError(f"没有城市「{name}」的车站数据。目前支持：{', '.join(cities)}")
+
+
+def _rail_cache_path(origin_code: str, dest_code: str, train_date: str) -> Path:
+    return RAIL_CACHE_DIR / f"rail_{origin_code}_{dest_code}_{train_date}.json"
+
+
+def _rail_read_cache(path: Path) -> dict | None:
+    try:
+        if not path.exists():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if time.time() - float(data.get("fetched_at", 0)) > RAIL_CACHE_TTL:
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def _rail_write_cache(path: Path, rows: list[dict]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"fetched_at": time.time(), "rows": rows}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def _rail_fetch(origin_code: str, dest_code: str, train_date: str) -> list[dict]:
+    """请求 12306，返回原始车次列表（未加工）。失败抛异常，由调用方降级。"""
+    params = urllib.parse.urlencode({
+        "leftTicketDTO.train_date": train_date,
+        "leftTicketDTO.from_station": origin_code,
+        "leftTicketDTO.to_station": dest_code,
+        "purpose_codes": "ADULT",
+    })
+    request = urllib.request.Request(
+        f"{RAIL_API}?{params}",
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            ),
+            "Referer": "https://kyfw.12306.cn/otn/leftTicket/init",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=RAIL_TIMEOUT) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+
+    if not payload.get("status") or "data" not in payload:
+        raise RuntimeError("12306 返回状态异常")
+    return [item["queryLeftNewDTO"] for item in (payload.get("data") or [])]
+
+
+def _parse_seat_prices(row: dict) -> dict[str, float]:
+    """把一行车次的所有座席价转成 {中文名: 元}，缺失的座席不出现。"""
+    prices: dict[str, float] = {}
+    for seat_name, field in SEAT_FIELDS.items():
+        raw = str(row.get(field) or "").strip()
+        if not raw or not raw.isdigit():
+            continue
+        value = int(raw) / 10.0   # 接口单位是「分」
+        if value > 0:
+            prices[seat_name] = value
+    return prices
+
+
+def _lishi_to_minutes(lishi) -> float | None:
+    """把 12306 的历时字符串 "01:42" 转成分钟数。格式不对返回 None。"""
+    text = str(lishi or "").strip()
+    if ":" not in text:
+        return None
+    try:
+        hours, _, minutes = text.partition(":")
+        return int(hours) * 60 + int(minutes)
+    except ValueError:
+        return None
+
+
+def _filter_departed(rows: list[dict], train_date: str) -> tuple[list[dict], bool]:
+    """查询日期是今天时，丢掉已经发车的车次。
+
+    为什么需要：晚上查当天，上午的车早开走了，不滤掉会给出误导性的低价。
+    留 30 分钟余量给「赶到车站」。
+    返回 (过滤后车次, 是否发生了过滤)。
+    """
+    if train_date != _date.today().isoformat():
+        return rows, False
+    cutoff = (datetime.now() + timedelta(minutes=30)).strftime("%H:%M")
+    kept = [r for r in rows if str(r.get("start_time") or "99:99") >= cutoff]
+    return kept, len(kept) != len(rows)
+
+
+def default_train_date() -> str:
+    """默认查询日期 = 查询时的第二天。
+
+    为什么不取当天：一天推进中当天车次会被陆续发走，晚上查询可能只剩个位数
+    车次（实测上海→杭州 21 点后仅剩 11 个 G 字头），票价参考价值失真。
+    取次日则始终能看到完整班次。
+    """
+    return (_date.today() + timedelta(days=1)).isoformat()
+
+
+def _rail_query(
+    origin: str, destination: str, train_date: str, seat: str, people: int
+) -> dict:
+    """查一条线路的实时票价。
+
+    返回 dict：
+      ok        —— 是否拿到实时数据
+      reason    —— ok=False 时的降级原因（给用户看的）
+      rows      —— 原始车次列表（ok=True 时有值）
+      filtered  —— 是否按已发车过滤过
+      note      —— 附加说明（如预售期、缓存）
+    """
+    seat = str(seat or "二等座").strip()
+    if seat not in SEAT_FIELDS:
+        seat = "二等座"
+
+    result = {"ok": False, "reason": "", "rows": [], "filtered": False,
+              "note": "", "seat": seat}
+
+    # ① 日期校验
+    try:
+        want = datetime.strptime(str(train_date).strip(), "%Y-%m-%d").date()
+    except ValueError:
+        result["reason"] = f"日期格式应为 YYYY-MM-DD，收到的是「{train_date}」，已改用估算"
+        return result
+
+    today = _date.today()
+    if want < today:
+        result["reason"] = f"日期 {want} 已过去，已改用估算"
+        return result
+    if (want - today).days > RAIL_PRESALE_DAYS:
+        result["reason"] = (
+            f"12306 预售期只有 {RAIL_PRESALE_DAYS} 天，{want} 还查不到票价，已改用估算"
+        )
+        return result
+
+    # ② 车站码
+    try:
+        origin_code = _rail_station_code(origin)
+        dest_code = _rail_station_code(destination)
+    except ValueError:
+        raise   # 城市不存在属于参数错误，应该让模型看到并修正
+
+    # ③ 缓存
+    cache = _rail_cache_path(origin_code, dest_code, want.isoformat())
+    cached = _rail_read_cache(cache)
+    if cached:
+        rows = cached.get("rows") or []
+        result.update(ok=True, rows=rows, note="使用 6 小时内缓存")
+    else:
+        try:
+            rows = _rail_fetch(origin_code, dest_code, want.isoformat())
+        except Exception as exc:
+            result["reason"] = (
+                f"联网查询 12306 失败（{type(exc).__name__}），已改用估算；"
+                f"若本机需要代理才能上网，请检查代理设置"
+            )
+            return result
+        _rail_write_cache(cache, rows)
+
+    if not rows:
+        result["reason"] = f"12306 查询 {want} 没有返回车次，已改用估算"
+        return result
+
+    # ④ 当天查询要过滤已发车
+    rows, filtered = _filter_departed(rows, want.isoformat())
+    result["filtered"] = filtered
+    if not rows:
+        result["reason"] = (
+            f"{want} 的车次今天已全部发车，建议查询明天或更晚的日期；当前改用估算"
+        )
+        return result
+
+    result.update(ok=True, rows=rows)
+    return result
+
+
+def _pick_rail_price(rows: list[dict], seat: str) -> dict:
+    """在车次里挑出用于「高铁」这一行的价格。
+
+    为什么要分车次类型：同一条线上 C/D 字头（动车）和 G 字头（高铁）差价很大。
+    实测上海→杭州：C/D 最低 44-45 元，G 最低 61 元。若不分类型直接取全局最低，
+    会把动车价贴到「高铁」这一行上，口径就错了。
+    所以优先只取 G 字头；这条线路没有 G 才退而取全部（并标注类型）。
+    """
+    priced: list[dict] = []
+    for r in rows:
+        p = _parse_seat_prices(r).get(seat)
+        if p:
+            priced.append({"price": p, "row": r,
+                           "type": str(r.get("station_train_code") or "")[:1]})
+
+    if not priced:
+        return {"ok": False}
+
+    g_only = [x for x in priced if x["type"] == "G"]
+    chosen = g_only if g_only else priced
+    cheapest = min(chosen, key=lambda x: x["price"])
+    fastest = min(chosen, key=lambda x: str(x["row"].get("lishi") or "99:99"))
+
+    types = sorted({x["type"] for x in priced})
+    return {
+        "ok": True,
+        "price": cheapest["price"],
+        "row": cheapest["row"],
+        "fastest": fastest["row"],
+        "fastest_price": fastest["price"],
+        "count": len(chosen),
+        "limited_to_g": bool(g_only),
+        "all_min": min(x["price"] for x in priced),
+        "types": types,
+        "cheapest_type": cheapest["type"],
+    }
+
+
+def _rail_summary(info: dict, origin: str, destination: str,
+                  train_date: str, people: int) -> list[str]:
+    """把实时车次整理成给人看的几行文字（Markdown）。"""
+    rows = info["rows"]
+    seat = info["seat"]
+    pick = _pick_rail_price(rows, seat)
+
+    lines: list[str] = []
+    lines.append(f"12306 实时票价（{train_date}，{seat}）")
+
+    if not pick.get("ok"):
+        lines.append(
+            f"注意：{train_date} 有 {len(rows)} 个车次，但没有 {seat} 的报价，"
+            f"可能该线路没有此座席，建议换一个 seat 值"
+        )
+        return lines
+
+    # 按车次类型分组（G/D/Z/C/T/K...）
+    by_type: dict[str, int] = defaultdict(int)
+    for r in rows:
+        if _parse_seat_prices(r).get(seat):
+            code = str(r.get("station_train_code") or "")
+            by_type[code[:1] or "?"] += 1
+    type_text = "、".join(f"{k} {v} 趟" for k, v in sorted(by_type.items()))
+
+    row = pick["row"]
+    lines.append("")
+    lines.append(f"当日可选车次（{type_text}）")
+    if pick["limited_to_g"]:
+        lines.append(
+            f"高铁（G 字头）共 {pick['count']} 趟，最低 {pick['price']:.0f} 元"
+        )
+    else:
+        lines.append(
+            f"该线路没有 G 字头，取全部 {pick['count']} 趟，最低 {pick['price']:.0f} 元"
+        )
+    lines.append(
+        f"最便宜：{row.get('station_train_code')} "
+        f"{row.get('from_station_name')}→{row.get('to_station_name')} "
+        f"{row.get('start_time')}发车，历时 {row.get('lishi')}，{pick['price']:.0f} 元"
+    )
+    fast = pick["fastest"]
+    lines.append(
+        f"最省时：{fast.get('station_train_code')} 历时 {fast.get('lishi')}，"
+        f"{pick['fastest_price']:.0f} 元"
+    )
+    # 动车更便宜时，如实说明，让用户知道还有更省的选择
+    if pick["limited_to_g"] and pick["all_min"] < pick["price"]:
+        lines.append(
+            f"补充：若接受动车（C/D 字头），最低可到 {pick['all_min']:.0f} 元"
+        )
+    if info.get("filtered"):
+        lines.append("提示：查询的是今天，已剔除当前时刻之后 30 分钟内会发车的车次")
+    if info.get("note"):
+        lines.append(f"提示：{info['note']}")
+    return lines
+
+
 def _clock(minutes: float) -> str:
     """把「从 0 点起的分钟数」格式化成 HH:MM。"""
     total = int(round(minutes))
@@ -316,8 +635,10 @@ class SearchSpots(Tool):
 class CompareTransport(Tool):
     name = "compare_transport"
     description = (
-        "比较从出发城市到目的地城市的多种交通方式（高铁/飞机/自驾），"
-        "给出票价、里程、门到门耗时和推荐。票价是参考估算，不是实时票价。"
+        "比较从出发城市到目的地城市的多种交通方式（高铁/飞机/自驾/大巴），"
+        "给出票价、里程、门到门耗时和推荐。"
+        "高铁票价优先查 12306 实时数据（需给 start_date，默认查明天），"
+        "查不到时自动回退为估算；飞机/自驾/大巴为参考估算，非实时。"
     )
     parameters = {
         "type": "object",
@@ -325,11 +646,23 @@ class CompareTransport(Tool):
             "origin": {"type": "string", "description": "出发城市，例如 上海"},
             "destination": {"type": "string", "description": "目的地城市，例如 杭州"},
             "people": {"type": "integer", "description": "出行人数，默认 2"},
+            "start_date": {
+                "type": "string",
+                "description": (
+                    "出发日期 YYYY-MM-DD。不填默认查明天（12306 预售期 14 天，"
+                    "超期会自动回退为估算）"
+                ),
+            },
+            "seat": {
+                "type": "string",
+                "description": "高铁座席：二等座（默认）/ 一等座 / 商务座 / 硬卧 / 软卧 / 硬座",
+            },
         },
         "required": ["origin", "destination"],
     }
 
-    def run(self, origin: str, destination: str, people: int = 2) -> str:
+    def run(self, origin: str, destination: str, people: int = 2,
+            start_date: str = "", seat: str = "二等座") -> str:
         cities = {r["城市"].strip(): r for r in _read_csv("cities.csv")}
         rates = {r["方式"].strip(): r for r in _read_csv("transport_rates.csv")}
         routes = _read_csv("routes.csv")
@@ -345,6 +678,13 @@ class CompareTransport(Tool):
 
         people = max(1, int(_num(people, 2)))
 
+        # 出发日期：不填就查明天。晚上查当天会因车次已发走而严重失真。
+        used_default_date = not str(start_date or "").strip()
+        train_date = default_train_date() if used_default_date else str(start_date).strip()
+
+        # 高铁实时票价（失败不影响流程，只是回退估算）
+        rail = _rail_query(origin, destination, train_date, seat, people)
+
         def rate(mode: str) -> tuple[float, float]:
             row = rates.get(mode)
             if not row:
@@ -359,19 +699,34 @@ class CompareTransport(Tool):
 
         options = []
 
-        # 高铁
+        # 高铁：优先用 12306 实时价，拿不到才回退估算
         g_rate, g_fixed = rate("高铁G")
         g_price, g_minutes = calibrated.get("高铁", (round((g_rate * km + g_fixed) / 5) * 5, km / 200 * 60))
+        g_source = "估算"
+        g_note = "市区到市区，准点"
+        if rail["ok"]:
+            pick = _pick_rail_price(rail["rows"], rail["seat"])
+            if pick.get("ok"):
+                g_price = pick["price"]
+                g_minutes = (
+                    _lishi_to_minutes(pick["fastest"].get("lishi")) or g_minutes
+                )
+                g_source = "12306 实时"
+                kind = "G 字头" if pick["limited_to_g"] else "全部车次"
+                g_note = (
+                    f"该座席当日最低价（{rail['seat']}，{kind} {pick['count']} 趟）"
+                )
         options.append({
             "方式": "高铁",
             "时长": g_minutes,
             "门到门": g_minutes + 60,      # 家→站 30 + 提前 30 + 站→酒店 0（并入 60）
             "人均": g_price,
             "总价": g_price * people,
-            "说明": "市区到市区，准点",
+            "说明": g_note,
+            "来源": g_source,
         })
 
-        # 飞机
+        # 飞机：维持估算，明确标注非实时
         a_rate, a_fixed = rate("飞机")
         a_price, a_minutes = calibrated.get("飞机", (round((a_rate * km + a_fixed) / 10) * 10, 90 + km / 12))
         options.append({
@@ -380,7 +735,8 @@ class CompareTransport(Tool):
             "门到门": a_minutes + 150,     # 家→机场 60 + 提前 90
             "人均": a_price,
             "总价": a_price * people,
-            "说明": "机场远，安检与候机时间长",
+            "说明": "机场远，安检与候机时间长；参考估算，非实时",
+            "来源": "估算",
         })
 
         # 自驾
@@ -394,6 +750,7 @@ class CompareTransport(Tool):
             "人均": car_total / people,
             "总价": car_total,
             "说明": "灵活，但疲劳、停车难（按整车油费+过路费计）",
+            "来源": "估算",
         })
 
         # 大巴
@@ -406,23 +763,41 @@ class CompareTransport(Tool):
             "人均": b_price,
             "总价": b_price * people,
             "说明": "便宜但舒适度差",
+            "来源": "估算",
         })
 
-        lines = [f"{origin} → {destination}（{people} 人）", ""]
+        lines = [f"{origin} → {destination}（{people} 人）"]
+        if used_default_date:
+            lines.append(
+                f"查询日期：{train_date}（未指定出发日期，默认查明天——"
+                f"查当天会因车次陆续发车而失真）"
+            )
+        else:
+            lines.append(f"查询日期：{train_date}")
+        lines.append("")
         lines.append(f"直线距离 {straight:.0f} km，按绕行系数估算实际里程约 {km:.0f} km")
         if calibrated:
             lines.append(f"该线路有 {len(calibrated)} 种方式的真实参考价，已用于校准")
+
+        # 实时票价明细（成功时多给几行，失败时说明原因）
+        if rail["ok"]:
+            lines.append("")
+            lines.extend(_rail_summary(rail, origin, destination, train_date, people))
+        else:
+            lines.append("")
+            lines.append(f"高铁票价：{rail['reason']}")
+
         lines.append("")
-        lines.append("| 方式 | 门到门 | 人均单程 | 2 人往返 | 说明 |")
-        lines.append("| --- | --- | --- | --- | --- |")
+        lines.append("| 方式 | 门到门 | 人均单程 | 往返合计 | 数据来源 | 说明 |")
+        lines.append("| --- | --- | --- | --- | --- | --- |")
         for op in options:
             hours = op["门到门"] / 60
             lines.append(
                 f"| {op['方式']} | 约 {hours:.1f} 小时 | {op['人均']:.0f} 元 "
-                f"| {op['总价'] * 2:.0f} 元 | {op['说明']} |"
+                f"| {op['总价'] * 2:.0f} 元 | {op['来源']} | {op['说明']} |"
             )
         lines.append("")
-        lines.append("注：「2 人往返」= 人均单程 × 人数 × 2；调用 estimate_budget 时 transport 参数请传往返合计。")
+        lines.append("注：「往返合计」= 人均单程 × 人数 × 2；调用 estimate_budget 时 transport 参数请传往返合计。")
 
         # 推荐逻辑：短途优先高铁，长途优先飞机，人多且中等距离考虑自驾
         best = min(options[:2], key=lambda o: o["总价"] + o["门到门"] * 1.5)
@@ -433,7 +808,13 @@ class CompareTransport(Tool):
             f"推荐：{best['方式']}（门到门约 {best['门到门'] / 60:.1f} 小时，"
             f"{people} 人单程 {best['总价']:.0f} 元，往返共 {best['总价'] * 2:.0f} 元）"
         )
-        lines.append("注意：票价为参考估算（里程×单价，部分线路用真实参考价校准），实际以购票平台为准。")
+        if rail["ok"]:
+            lines.append(
+                f"票价口径：高铁为 12306 实时查询（{train_date}，{rail['seat']}）；"
+                f"飞机/自驾/大巴为估算值，非实时，实际以购票平台为准。"
+            )
+        else:
+            lines.append("票价口径：全部为参考估算（里程×单价，部分线路用真实参考价校准），实际以购票平台为准。")
         return "\n".join(lines)
 
 

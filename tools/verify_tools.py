@@ -108,7 +108,9 @@ class VerifyPlan(Tool):
                     ok,
                     f"按线路重算：{origin}→{destination} 高铁人均单程约 {expected['price']:.0f} 元，"
                     f"{people_i} 人往返应约 {expected_round:.0f} 元；申报 {transport_round_trip:.0f} 元"
-                    + ("，一致" if ok else f"，偏差 {diff_ratio * 100:.0f}%"),
+                    + ("，一致" if ok else f"，偏差 {diff_ratio * 100:.0f}%")
+                    + "（此处用本地参考价核算；若上游 compare_transport 用了 12306 实时价，"
+                      "两者有差异属正常，只要偏差在 40% 内即视为合理）"
                 ))
             except Exception as exc:
                 checks.append((True, f"线路重算跳过（{exc}）"))
