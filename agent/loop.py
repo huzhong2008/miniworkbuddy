@@ -64,7 +64,7 @@ def parse_arguments(raw) -> dict:
         return {}
 
 
-def run_agent(task: str, llm, max_steps: int = 12, emit: Emit | None = None) -> str:
+def run_agent(task: str, llm, max_steps: int = 18, emit: Emit | None = None) -> str:
     emit = emit or _noop
 
     # 对话历史：模型的"记忆"就是这个列表，每一步都往里面追加
@@ -138,6 +138,10 @@ def run_agent(task: str, llm, max_steps: int = 12, emit: Emit | None = None) -> 
         # ⑤ 回到 ①，进入下一轮
 
     # 兜底：防止模型无限循环
-    msg = f"已达到最大步数 {max_steps}，任务未完成，已停止。"
+    msg = (
+        f"已达到最大步数 {max_steps}，循环已停止。"
+        "如果上面已经生成了成品文件，可以直接使用；"
+        "如果还没导出，请把任务拆小一点重试。"
+    )
     emit("final", {"step": max_steps, "content": msg})
     return msg
