@@ -606,6 +606,7 @@ class PlanItinerary(Tool):
         notes = _notes_map()
         foods = _food_rows(city)
         used_foods: set[str] = set()
+        food_lines: list[tuple[int, str, list[str]]] = []
         total_ticket = 0.0
         total_transfer_cost = 0
         for i, day in enumerate(itinerary, start=1):
@@ -645,7 +646,7 @@ class PlanItinerary(Tool):
             if len(areas) == 1:
                 lines.append(f"   理由：当日景点同属「{next(iter(areas))}」，可减少往返奔波")
 
-            # 按当天所在区域推荐两道当地美食（午餐 / 晚餐）
+            # 美食不在每日行程里逐餐罗列，收集起来单独成节
             if foods:
                 day_areas_ordered = list(dict.fromkeys(s["区域"].strip() for s in day))
 
@@ -674,13 +675,15 @@ class PlanItinerary(Tool):
                     if item:
                         used_foods.add(item["名称"])
                         picks.append((slot, item))
-
                 if picks:
-                    parts = [
-                        f"{slot}：{f['名称']}（{f['类型']}，人均 {f['_人均']:.0f} 元，{f['_区域']}）"
-                        for slot, f in picks
-                    ]
-                    lines.append("   当地美食：" + "；".join(parts))
+                    food_lines.append((
+                        i,
+                        "、".join(sorted(areas)),
+                        [
+                            f"{slot} {f['名称']}（{f['类型']}，人均 {f['_人均']:.0f} 元）"
+                            for slot, f in picks
+                        ],
+                    ))
             lines.append("")
         lines.append(f"门票合计约 {total_ticket:.0f} 元／人；未安排的景点可作备选。")
 
@@ -701,6 +704,13 @@ class PlanItinerary(Tool):
                 f"景点间市内交通（按打车估算，整车）：约 {total_transfer_cost:.0f} 元；"
                 f"调用 estimate_budget 时把 {total_transfer_cost:.0f} 传给 intra_city。"
             )
+
+        if food_lines:
+            lines.append("")
+            lines.append("## 当地美食推荐（按当天所在区域）")
+            for day_idx, area_text, parts in food_lines:
+                lines.append(f"- Day{day_idx}（{area_text}）：" + "；".join(parts))
+            lines.append("提示：以上为就近推荐，人均为参考值。成品里请把美食**单独成节**，不要塞进每日行程。")
 
         # 附带生成"行程时间轴"图，方便直接插入 Word
         chart_rel = f"output/{city}{days}日行程时间轴.png"
