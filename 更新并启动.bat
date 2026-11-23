@@ -3,31 +3,26 @@ chcp 65001 >nul
 title MiniWorkBuddy - 更新并启动
 cd /d "%~dp0"
 
-echo ==========================================================
-echo   MiniWorkBuddy
-echo ==========================================================
-echo.
-
-if not exist ".git" (
-    echo   [!] 这个副本不是从 GitHub 克隆的，没法自动更新。
+echo ==========================================
+echo   1. 正在拉取最新代码...
+echo ==========================================
+git pull
+if errorlevel 1 (
     echo.
-    echo   要获得自动更新能力，请用下面方式之一获取代码：
-    echo     1. 安装了 Git：git clone ^<仓库地址^>
-    echo     2. 没装 Git：到 GitHub 页面点 Code - Download ZIP
+    echo   [警告] 拉取失败！可能是网络连不上 GitHub。
+    echo          本次启动用的还是【本地现有代码】，不是最新版。
+    echo          如需更新，请等网络恢复后重新双击本脚本，
+    echo          或让搭档把改动的文件直接发给你。
     echo.
-    echo   现在仍然可以直接启动（使用当前这份代码）：
+) else (
     echo.
-    pause
-    goto START
+    echo   [OK] 已拉取完成。
+    echo.
 )
 
-echo   正在拉取最新代码...
-git pull
-echo.
-echo   拉取完成，正在启动...
-echo.
-
-:START
+echo ==========================================
+echo   2. 正在重启服务...
+echo ==========================================
 start "MiniWorkBuddy-Server" /min cmd /c "python web_app.py"
 ping -n 4 127.0.0.1 >nul
 start "" http://127.0.0.1:8000/
