@@ -50,7 +50,7 @@ PAGE = """
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="{{FAVICON}}">
-<title>MiniWorkBuddy · 一句话 → 成品</title>
+<title>MiniWorkBuddy · 一句话 → 行程方案</title>
 <style>
   :root{
     --bg:#f5f7fa; --card:#ffffff; --text:#1f2937; --muted:#6b7280;
@@ -141,17 +141,17 @@ PAGE = """
     <img src="{{FAVICON}}" alt="MiniWorkBuddy">
     <div>
       <h1>MiniWorkBuddy</h1>
-      <p class="sub">一句话 → 自动拆步骤 → 调用工具 → 交出成品文件</p>
+      <p class="sub">一句话 → 自动拆步骤 → 调用工具 → 交出一份可执行的行程方案</p>
     </div>
   </header>
 
   <div class="caps">
-    <span class="chip">支持：CSV 统计 → 图表 → Word 报告</span>
+    <span class="chip">支持：杭州 / 西安 / 成都 / 北京 · 行程 + 交通对比 + 预算</span>
     <span class="chip plain" id="toolCount">工具加载中…</span>
   </div>
 
   <div class="card">
-    <textarea id="task">把 data/sales.csv 按月份汇总，生成图表，并导出一份 Word 报告</textarea>
+    <textarea id="task">上海出发，杭州3天，两个人，预算3000，喜欢自然和人文</textarea>
     <div class="chips" id="examples"></div>
     <div class="row">
       <button class="primary" id="run">开始执行</button>
@@ -168,10 +168,10 @@ PAGE = """
 
 <script>
 const EXAMPLES = [
-  '把 data/sales.csv 按月份汇总，生成图表，并导出一份 Word 报告',
-  '分析 data/sales.csv，按产品汇总金额，生成柱状图并导出 Word',
-  'data/sales.csv 里哪个产品卖得最多？按数量统计并出报告',
-  'data/sales.csv 这批数据能说明什么问题？给我一份带图的完整分析报告'
+  '上海出发，杭州3天，两个人，预算3000，喜欢自然和人文',
+  '从北京去西安，4天，2个人，想看历史古迹，预算4000',
+  '成都3天，两个人，爱吃也爱看熊猫，节奏别太赶',
+  '广州出发去杭州，2天，一个人，预算1500，想安静一点'
 ];
 
 const logEl = document.getElementById('log');
@@ -289,7 +289,7 @@ btn.onclick = function () {
     timerEl.textContent = '已用时 ' + ((Date.now() - startedAt) / 1000).toFixed(1) + ' 秒';
   }, 100);
 
-  const task = taskEl.value.trim() || '把 data/sales.csv 按月份汇总出一份报告';
+  const task = taskEl.value.trim() || '上海出发，杭州3天，两个人，预算3000，喜欢自然和人文';
   const mode = mock.checked ? 'mock' : 'llm';
   es = new EventSource('/run?task=' + encodeURIComponent(task) + '&mode=' + mode);
 

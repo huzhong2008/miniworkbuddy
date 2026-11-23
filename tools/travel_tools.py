@@ -369,52 +369,59 @@ class PlanItinerary(Tool):
             r["_score"] = sum(2 for t in wanted if t in r["_tags"]) + (1 if r["_price"] == 0 else 0)
             pool.append(r)
 
-        # 按 区域 -> 评分 排序，形成"区域块"
+        # 按区域分桶，桶内按评分从高到低
         by_area: dict[str, list[dict]] = defaultdict(list)
         for r in pool:
             by_area[r["区域"].strip()].append(r)
         for bucket in by_area.values():
             bucket.sort(key=lambda r: (-r["_score"], r["_price"]))
 
-        # 区域按"可用景点总时长"降序，优先安排内容多的区域
+        # 区域按"可游览总时长"降序
         area_order = sorted(by_area, key=lambda a: -sum(x["_minutes"] for x in by_area[a]))
 
         itinerary: list[list[dict]] = [[] for _ in range(days)]
         used: set[str] = set()
 
-        for area in area_order:
-            for spot in by_area[area]:
+        # 给每一天指定一个"主区域"：区域够多就一天一区，不够就轮流
+        day_area: list[str] = []
+        if len(area_order) >= days:
+            day_area = area_order[:days]
+        else:
+            day_area = [area_order[i % len(area_order)] for i in range(days)]
+
+        def take(area: str, i: int) -> bool:
+            """从 area 里取一个还没用过、且放得下的景点放进第 i 天。"""
+            day = itinerary[i]
+            if len(day) >= rule["max_spots"]:
+                return False
+            for spot in by_area.get(area, []):
                 if spot["名称"] in used:
                     continue
-                placed = False
-                # 优先放进"还没排满、且已有同区域景点或为空"的那一天
-                candidates = sorted(
-                    range(days),
-                    key=lambda i: (
-                        0 if any(s["区域"] == area for s in itinerary[i]) else (1 if not itinerary[i] else 2),
-                        sum(s["_minutes"] for s in itinerary[i]),
-                    ),
-                )
-                for i in candidates:
-                    day = itinerary[i]
-                    minutes = sum(s["_minutes"] for s in day)
-                    if len(day) < rule["max_spots"] and minutes + spot["_minutes"] <= rule["max_minutes"]:
-                        day.append(spot)
-                        used.add(spot["名称"])
-                        placed = True
-                        break
-                if not placed:
+                if sum(s["_minutes"] for s in day) + spot["_minutes"] > rule["max_minutes"]:
                     continue
+                day.append(spot)
+                used.add(spot["名称"])
+                return True
+            return False
 
-        # 补齐：某些天太空就从其他天挪，保证每天至少 2 个（如果景点够）
-        total_available = len(used)
-        if total_available >= days * 2:
-            for i, day in enumerate(itinerary):
-                while len(day) < 2:
-                    donor = max(range(days), key=lambda j: len(itinerary[j]))
-                    if donor == i or len(itinerary[donor]) <= 2:
-                        break
-                    day.append(itinerary[donor].pop())
+        # 第一轮：每天装满自己的主区域（这样不同天去不同片区，减少来回奔波）
+        for i in range(days):
+            while take(day_area[i], i):
+                pass
+
+        # 第二轮：每天不足 2 个景点时，从剩余景点最多的区域借，保证每天有内容
+        for i in range(days):
+            while len(itinerary[i]) < min(2, rule["max_spots"]):
+                remaining = {
+                    area: [s for s in bucket if s["名称"] not in used]
+                    for area, bucket in by_area.items()
+                }
+                remaining = {a: v for a, v in remaining.items() if v}
+                if not remaining:
+                    break
+                richest = max(remaining, key=lambda a: len(remaining[a]))
+                if not take(richest, i):
+                    break
 
         lines = [f"{city} {days} 天行程（{pace}节奏，偏好：{tags or '不限'}）", ""]
         total_ticket = 0.0

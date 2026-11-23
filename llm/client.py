@@ -72,25 +72,38 @@ class MockLLM:
             return ToolCall(f"call_{i}", name, json.dumps(args, ensure_ascii=False))
 
         self._script = [
-            call(1, "list_dir", {"path": "data"}),
-            call(2, "analyze_csv", {
-                "path": "data/sales.csv", "group_by": "月份", "sum_column": "金额",
+            call(1, "search_spots", {
+                "city": "杭州", "tags": "自然|人文", "limit": 10,
             }),
-            call(3, "make_chart", {
-                "path": "data/sales.csv", "group_by": "月份", "sum_column": "金额",
-                "out": "output/sales_by_month.png", "title": "各月销售额",
+            call(2, "compare_transport", {
+                "origin": "上海", "destination": "杭州", "people": 2,
             }),
-            call(4, "export_docx", {
-                "title": "销售数据分析报告",
+            call(3, "plan_itinerary", {
+                "city": "杭州", "days": 3, "pace": "舒适", "tags": "自然|人文",
+            }),
+            call(4, "estimate_budget", {
+                "days": 3, "people": 2, "level": "舒适", "transport": 292, "tickets": 110,
+            }),
+            call(5, "export_docx", {
+                "title": "杭州 3 日行程方案（上海出发 · 2 人）",
                 "sections": (
-                    "## 一、数据概览\n"
-                    "统计了 data/sales.csv 中的销售记录，按月份汇总金额。\n"
-                    "## 二、各月销售额\n"
-                    "图表见 output/sales_by_month.png。\n"
-                    "## 三、结论\n"
-                    "销售额整体呈上升趋势，建议继续投放。"
+                    "## 需求与假设\n"
+                    "- 出发地：上海；目的地：杭州；天数：3 天；人数：2 人；偏好：自然 + 人文\n"
+                    "- 未提供精确预算，按 3000 元估算。所有票价为参考估算。\n"
+                    "## 交通方案\n"
+                    "- 推荐高铁：门到门约 1.8 小时，人均 73 元，2 人往返约 292 元\n"
+                    "## Day 1 西湖区\n"
+                    "- 西湖（180 分钟，免费）→ 九溪烟树（120 分钟，免费）→ 保俶塔（45 分钟，免费）\n"
+                    "## Day 2 上城区\n"
+                    "- 南宋御街（60 分钟，免费）→ 胡雪岩故居（60 分钟，20 元）→ 城隍阁（60 分钟，30 元）\n"
+                    "## Day 3 余杭区\n"
+                    "- 良渚博物院（90 分钟，免费）→ 良渚古城遗址公园（150 分钟，60 元）\n"
+                    "## 预算估算（2 人 · 舒适档）\n"
+                    "- 交通 292 + 住宿 800 + 餐饮 900 + 市内交通 300 + 门票 220 ≈ 2512 元，人均约 1256 元\n"
+                    "## 注意事项\n"
+                    "- 票价与预算为参考估算，实际以购票平台为准；灵隐寺等热门景点需提前预约。"
                 ),
-                "out": "output/report.docx",
+                "out": "output/杭州3日行程-Mock.docx",
             }),
         ]
         self._index = 0
@@ -101,8 +114,7 @@ class MockLLM:
             self._index += 1
             return Turn(content="", tool_calls=[call])
         return Turn(
-            content="【Mock 模式】主循环已走完 4 次工具调用。"
-                    "如果上面有工具报错，按错误提示 pip install 对应库即可。"
-                    "换成真实模型：把 .env 填好，然后用 python app.py \"你的任务\"。",
+            content="【Mock 模式】主循环已走完 5 次工具调用（筛景点 → 交通对比 → 排行程 → 算预算 → 导出 Word）。"
+                    "这是写死的演示剧本，不消耗 API；换成真实模型后，步骤和内容由模型自己决定。",
             tool_calls=[],
         )
