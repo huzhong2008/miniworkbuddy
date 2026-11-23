@@ -21,6 +21,7 @@ from .base import Tool
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
+OUTPUT_DIR = ROOT / "output"
 
 
 # ---------------------------------------------------------------- 通用工具函数
@@ -67,6 +68,75 @@ def _split_tags(text: str) -> list[str]:
     if not text:
         return []
     return [t.strip() for t in str(text).replace("|", ",").replace("、", ",").split(",") if t.strip()]
+
+
+def _clock(minutes: float) -> str:
+    """把「从 0 点起的分钟数」格式化成 HH:MM。"""
+    total = int(round(minutes))
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def draw_timeline(city: str, itinerary: list[list[dict]], out: Path) -> str:
+    """把每日行程画成时间轴（甘特图风格），保存为 PNG。"""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError as e:
+        raise RuntimeError("缺少 matplotlib，请先执行：pip install matplotlib") from e
+
+    plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "Arial Unicode MS"]
+    plt.rcParams["axes.unicode_minus"] = False
+
+    start_minute = 9 * 60      # 每天 09:00 出发
+    gap = 20                   # 景点之间预留 20 分钟路上时间
+    colors = ["#2563eb", "#7c3aed", "#0ea5e9", "#22c55e", "#f59e0b", "#ef4444"]
+
+    days_with_items = [d for d in itinerary if d]
+    if not days_with_items:
+        raise ValueError("没有可画的行程")
+
+    fig, ax = plt.subplots(figsize=(9.4, 0.95 * len(itinerary) + 2.0), dpi=150)
+    max_end = start_minute
+
+    for di, day in enumerate(itinerary):
+        y = len(itinerary) - 1 - di          # Day1 画在最上方
+        cursor = start_minute
+        for si, spot in enumerate(day):
+            duration = spot["_minutes"]
+            ax.barh(y, duration, left=cursor, height=0.52,
+                    color=colors[si % len(colors)], edgecolor="white", linewidth=1.2)
+            if duration >= 75:
+                ax.text(cursor + duration / 2, y, spot["名称"], ha="center", va="center",
+                        color="white", fontsize=9, fontweight="bold")
+            else:
+                ax.text(cursor + duration / 2, y + 0.30, spot["名称"], ha="center", va="bottom",
+                        color="#334155", fontsize=8)
+            cursor += duration + gap
+        max_end = max(max_end, cursor)
+        if day:
+            ax.text(cursor - gap + 4, y, f"结束 {_clock(cursor - gap)}", va="center",
+                    fontsize=8, color="#64748b")
+
+    ax.set_yticks([len(itinerary) - 1 - i for i in range(len(itinerary))])
+    ax.set_yticklabels([f"Day {i + 1}" for i in range(len(itinerary))], fontsize=10)
+    ax.set_ylim(-0.6, len(itinerary) - 0.4)
+
+    ticks = list(range(start_minute, int(max_end) + 60, 120))
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([_clock(t) for t in ticks], fontsize=9)
+    ax.set_xlim(start_minute - 20, max_end + 55)
+    ax.grid(axis="x", linestyle="--", alpha=0.35)
+    ax.set_axisbelow(True)
+    for spine in ("top", "right"):
+        ax.spines[spine].set_visible(False)
+    ax.set_title(f"{city} · 行程时间轴（每天 09:00 出发）", fontsize=13, pad=12)
+
+    fig.tight_layout()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, bbox_inches="tight")
+    plt.close(fig)
+    return f"时间轴覆盖 {len(days_with_items)} 天行程"
 
 
 # ---------------------------------------------------------------- search_spots
@@ -443,6 +513,18 @@ class PlanItinerary(Tool):
                 lines.append(f"   理由：当日景点同属「{next(iter(areas))}」，可减少往返奔波")
             lines.append("")
         lines.append(f"门票合计约 {total_ticket:.0f} 元／人；未安排的景点可作备选。")
+
+        # 附带生成"行程时间轴"图，方便直接插入 Word
+        chart_rel = f"output/{city}{days}日行程时间轴.png"
+        chart_path = ROOT / chart_rel
+        try:
+            message = draw_timeline(city, itinerary, chart_path)
+            lines.append("")
+            lines.append(f"时间轴图已生成：{chart_rel}（在 export_docx 里用 [图片:{chart_rel}] 插入）")
+            lines.append(message)
+        except Exception as exc:  # 画图失败不影响行程本身
+            lines.append("")
+            lines.append(f"（时间轴图未能生成：{type(exc).__name__}: {exc}）")
         return "\n".join(lines)
 
 

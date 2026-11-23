@@ -24,7 +24,10 @@ SYSTEM_PROMPT = """你是 MiniWorkBuddy，一个旅行规划助手。你在本�
 4. plan_itinerary 排每日行程
 5. estimate_budget 汇总预算（transport 参数传 compare_transport 表格里的「往返合计」，不是单程；tickets 传人均门票）
 6. make_budget_chart 画预算构成图（用第 5 步的各项金额）
-7. export_docx 导出 Word，在「预算」章节里单独一行写 [图片:图片路径] 把图插进去
+7. export_docx 导出 Word。报告里至少插入两张图：
+   - plan_itinerary 返回的「行程时间轴图」放在每日行程章节
+   - make_budget_chart 生成的预算环形图放在预算章节
+   插图方式：单独一行写 [图片:图片路径]
 
 工作规范：
 1. 一次只调用一个工具，看到结果再决定下一步。
