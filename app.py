@@ -38,6 +38,11 @@ def printer(kind: str, data: dict) -> None:
     """
     if kind == "start":
         print(f"\n>> 任务：{data['task']}\n")
+    elif kind == "plan":
+        print("执行计划：")
+        for i, text in enumerate(data["steps"], start=1):
+            print(f"  {i}. {text}")
+        print()
     elif kind == "thinking":
         print(f"[第 {data['step']} 步] 思考中…")
     elif kind == "tool_call":
@@ -74,7 +79,7 @@ def main() -> int:
             print(f"- {tool.name}：{tool.description}")
         return 0
 
-    task = args.task or "把 data/sales.csv 按月份汇总，生成图表，并导出一份 Word 报告"
+    task = args.task or "上海出发，杭州3天，两个人，预算3000，喜欢自然和人文"
 
     if args.mock:
         from llm.client import MockLLM

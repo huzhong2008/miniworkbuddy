@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Callable
 
 from tools.registry import get_schemas, run_tool
@@ -19,6 +20,21 @@ from .prompts import SYSTEM_PROMPT
 
 # 事件回调：把循环里发生的事抛给外面（命令行打印 / 网页实时显示都用它）
 Emit = Callable[[str, dict], None]
+
+# 模型用 <plan>步骤1 | 步骤2</plan> 输出它的执行计划
+PLAN_PATTERN = re.compile(r"<plan>(.*?)</plan>", re.S | re.I)
+
+
+def parse_plan(raw: str) -> list[str]:
+    """把 <plan> 里的内容拆成步骤列表，去掉序号和多余符号。"""
+    steps: list[str] = []
+    for chunk in re.split(r"[|\n；;，,]", raw):
+        text = chunk.strip().strip("-•·*　 ").strip()
+        text = re.sub(r"^\d+[.、)）]\s*", "", text)
+        text = re.sub(r"^[①②③④⑤⑥⑦⑧⑨⑩]\s*", "", text)
+        if text:
+            steps.append(text[:24])
+    return steps[:8]
 
 
 def _noop(kind: str, data: dict) -> None:
@@ -58,21 +74,36 @@ def run_agent(task: str, llm, max_steps: int = 12, emit: Emit | None = None) -> 
     ]
     emit("start", {"task": task})
 
+    plan_steps: list[str] = []
+    done_count = 0
+
     for step in range(1, max_steps + 1):
         emit("thinking", {"step": step})
 
         # ① 问模型：下一步干什么？
         turn = llm.complete(messages, get_schemas())
+        content = turn.content or ""
+
+        # ①-b 从回复里抽取 <plan>…</plan>：这是"显式计划"，抽完从正文里去掉
+        if not plan_steps:
+            match = PLAN_PATTERN.search(content)
+            if match:
+                plan_steps = parse_plan(match.group(1))
+                if plan_steps:
+                    emit("plan", {"steps": plan_steps})
+                content = PLAN_PATTERN.sub("", content).strip()
 
         # ② 模型没要求调工具 → 它认为任务完成，退出循环
         if not turn.tool_calls:
-            emit("final", {"step": step, "content": turn.content})
-            return turn.content or "（模型没有返回内容）"
+            if plan_steps:
+                emit("plan_progress", {"done": len(plan_steps), "total": len(plan_steps)})
+            emit("final", {"step": step, "content": content})
+            return content or "（模型没有返回内容）"
 
         # ③ 把模型的"工具调用请求"记进历史（符合 OpenAI 消息格式）
         messages.append({
             "role": "assistant",
-            "content": turn.content or "",
+            "content": content,
             "tool_calls": [
                 {
                     "id": c.id,
@@ -93,6 +124,11 @@ def run_agent(task: str, llm, max_steps: int = 12, emit: Emit | None = None) -> 
             emit("tool_result", {
                 "step": step, "name": call.name, "ok": ok, "result": result,
             })
+
+            # 每完成一次工具调用，就推进一次计划清单的进度
+            if plan_steps:
+                done_count = min(len(plan_steps), done_count + 1)
+                emit("plan_progress", {"done": done_count, "total": len(plan_steps)})
 
             messages.append({
                 "role": "tool",

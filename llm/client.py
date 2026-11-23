@@ -119,7 +119,13 @@ class MockLLM:
         if self._index < len(self._script):
             call = self._script[self._index]
             self._index += 1
-            return Turn(content="", tool_calls=[call])
+            content = ""
+            if self._index == 1:
+                content = (
+                    "<plan>确认城市与天数 | 筛选景点 | 比较交通方式 | "
+                    "排每日行程 | 估算预算 | 导出 Word 报告</plan>"
+                )
+            return Turn(content=content, tool_calls=[call])
         return Turn(
             content="【Mock 模式】主循环已走完 5 次工具调用（筛景点 → 交通对比 → 排行程 → 算预算 → 导出 Word）。"
                     "这是写死的演示剧本，不消耗 API；换成真实模型后，步骤和内容由模型自己决定。",

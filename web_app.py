@@ -98,6 +98,17 @@ PAGE = """
   button.primary:disabled{opacity:.6;cursor:not-allowed}
   .hint{font-size:13px;color:var(--muted)}
   .timer{margin-left:auto;font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}
+  .plan{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:9px}
+  .plan li{display:flex;align-items:flex-start;gap:9px;font-size:14px;color:#334155;transition:color .2s}
+  .plan li .box{
+    width:18px;height:18px;border-radius:5px;border:1.5px solid #cbd5e1;background:#fff;
+    flex:0 0 auto;margin-top:2px;display:flex;align-items:center;justify-content:center;
+    font-size:11px;color:#fff;transition:background .2s,border-color .2s;
+  }
+  .plan li.done .box{background:#16a34a;border-color:#16a34a}
+  .plan li.done{color:#94a3b8;text-decoration:line-through}
+  .plan-head{font-size:12px;color:#6b7280;margin-bottom:10px;display:flex;justify-content:space-between}
+  #planCard{display:none}
   .empty{color:#94a3b8;font-size:14px;padding:8px 0}
   .step{position:relative;padding:0 0 20px 34px}
   .step:before{content:"";position:absolute;left:11px;top:26px;bottom:2px;width:2px;background:var(--line)}
@@ -160,6 +171,11 @@ PAGE = """
     </div>
   </div>
 
+  <div class="card" id="planCard">
+    <div class="plan-head"><span>执行计划（模型自己拆的）</span><span id="planCounter"></span></div>
+    <ul class="plan" id="planList"></ul>
+  </div>
+
   <div class="card">
     <div id="log"><div class="empty">执行过程会实时显示在这里。点「开始执行」试试。</div></div>
     <div class="files" id="files"></div>
@@ -180,6 +196,37 @@ const btn = document.getElementById('run');
 const mock = document.getElementById('mock');
 const timerEl = document.getElementById('timer');
 const examplesEl = document.getElementById('examples');
+const planCard = document.getElementById('planCard');
+const planList = document.getElementById('planList');
+const planCounter = document.getElementById('planCounter');
+
+function renderPlan(steps) {
+  planList.innerHTML = '';
+  if (!steps || !steps.length) { return; }
+  steps.forEach(function (text, i) {
+    const li = document.createElement('li');
+    const box = document.createElement('span');
+    box.className = 'box';
+    const label = document.createElement('span');
+    label.textContent = (i + 1) + '. ' + text;
+    li.appendChild(box);
+    li.appendChild(label);
+    planList.appendChild(li);
+  });
+  planCard.style.display = 'block';
+  planCounter.textContent = '0 / ' + steps.length;
+}
+
+function updatePlan(done, total) {
+  const items = planList.children;
+  for (let i = 0; i < items.length; i++) {
+    if (i < done) {
+      items[i].classList.add('done');
+      items[i].querySelector('.box').textContent = '✓';
+    }
+  }
+  planCounter.textContent = Math.min(done, total) + ' / ' + total;
+}
 const taskEl = document.getElementById('task');
 
 EXAMPLES.forEach(function (text, i) {
@@ -280,6 +327,9 @@ btn.onclick = function () {
 
   logEl.innerHTML = '';
   filesEl.innerHTML = '';
+  planList.innerHTML = '';
+  planCard.style.display = 'none';
+  planCounter.textContent = '';
   btn.disabled = true;
   btn.textContent = '执行中…';
 
@@ -299,6 +349,10 @@ btn.onclick = function () {
 
     if (ev.kind === 'start') {
       addStep('s-think', '▶', '任务', d.task);
+    } else if (ev.kind === 'plan') {
+      renderPlan(d.steps);
+    } else if (ev.kind === 'plan_progress') {
+      updatePlan(d.done, d.total);
     } else if (ev.kind === 'tool_call') {
       addStep('s-call', String(d.step), '调用工具 ' + d.name, JSON.stringify(d.args, null, 2));
     } else if (ev.kind === 'tool_result') {
