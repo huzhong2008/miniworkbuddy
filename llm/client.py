@@ -93,6 +93,12 @@ class MockLLM:
                 "out": "output/budget.png",
                 "title": "杭州3日游 · 预算构成（2人）",
             }),
+            call(8, "verify_plan", {
+                "days": 3, "people": 2, "budget_total": 2512,
+                "budget_items": "交通:292,住宿:800,餐饮:900,市内交通:300,门票:220",
+                "transport_round_trip": 292, "tickets_per_person": 110,
+                "origin": "上海", "destination": "杭州",
+            }),
             call(6, "export_docx", {
                 "title": "杭州 3 日行程方案（上海出发 · 2 人）",
                 "sections": (

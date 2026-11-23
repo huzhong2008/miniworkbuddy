@@ -1,61 +1,103 @@
-﻿# MiniWorkBuddy
+# MiniWorkBuddy
 
-一句话 → 自动拆解步骤 → 调用工具 → 交付成品 的本地智能体助手。
+一个本地运行的**旅行规划智能体**：输入一句话，它自己拆解步骤、调用工具，最后交出一份可直接照着走的行程方案（Word 文档，含行程时间轴图与预算构成图）。
 
-输入一句自然语言任务，程序自主规划步骤、调用工具，最终产出可查看的成品文件（图表 + Word 报告），全过程可见。
+> 例：`上海出发，杭州3天，两个人，预算3000，喜欢自然和人文`
+> → `output/杭州3日行程.docx`（行程表 + 交通对比 + 预算明细 + 两张图）
 
 ## 快速开始
 
 ```powershell
-# 1. 安装依赖
+# 1. 安装依赖（matplotlib / python-docx / openai）
 pip install -r requirements.txt
 
-# 2. 不需要 API key，先验证主循环能不能跑通
+# 2. 不花钱、不联网，先验证主循环（Mock 模式）
 python app.py --mock
 
-# 3. 查看所有工具
-python app.py --tools
+# 3. 接真实大模型
+copy .env.example .env      # 编辑 .env，填入 LLM_API_KEY
+python app.py "上海出发，杭州3天，两个人，预算3000，喜欢自然和人文"
+
+# 4. 打开网页界面（零第三方依赖，只用 Python 标准库）
+python web_app.py
+# 或直接双击 start.bat
 ```
 
-## 接入真实大模型
+## 支持的城市
 
-```powershell
-copy .env.example .env
-# 编辑 .env，填入你的 LLM_API_KEY（DeepSeek / OpenAI 均可）
-python app.py "把 data/sales.csv 按月份汇总，生成图表，出一份 Word 报告"
-```
+| 城市 | 景点数据 | 说明 |
+|---|---|---|
+| **杭州** | 25 条，门票与时长已填 | 数据最完整，推荐演示 |
+| 北京 | 14 条，门票时长待填 | 空值按 0 元 / 90 分钟处理 |
+| 西安 | 14 条，门票时长待填 | 同上 |
+| 成都 | 14 条，门票时长待填 | 同上 |
 
-## 工具清单（5 个）
+出发地支持：上海、北京、广州、深圳、南京、苏州、杭州、成都、西安、武汉、重庆、郑州。
+
+## 工具清单（8 个）
 
 | 工具 | 作用 | 类别 |
 |---|---|---|
-| `list_dir` | 列目录，确认数据文件位置 | 读文件 |
-| `read_file` | 读取文本文件，返回行数与前若干行 | 读文件 |
-| `analyze_csv` | 按列分组求和、算占比 | 算数据 |
-| `make_chart` | 把统计结果画成柱状图 PNG | 出成品 |
-| `export_docx` | 把整理好的内容导出成 Word | 出成品 |
+| `search_spots` | 按城市 / 标签 / 门票上限筛选景点 | 读文件 |
+| `compare_transport` | 高铁 / 飞机 / 自驾 / 大巴 对比，含门到门耗时 | 算数据 |
+| `get_weather` | 未来天气（open-meteo，联网，失败降级） | 联网 |
+| `plan_itinerary` | 按区域聚类排每日行程，附带生成时间轴图 | 算数据 |
+| `estimate_budget` | 交通 / 住宿 / 餐饮 / 门票分项估算 | 算数据 |
+| `make_budget_chart` | 预算构成环形图 | 出成品 |
+| `verify_plan` | 导出前自检：核对合计、门票换算、交通往返 | 质量保障 |
+| `export_docx` | 导出 Word（支持 `[图片:路径]` 插图） | 出成品 |
 
 ## 目录结构
 
 ```
-app.py              命令行入口（执行过程可见）
-agent/loop.py       ★ 主循环：规划 → 执行 → 结果回填，自己实现
-agent/prompts.py    系统提示词
-llm/client.py       大模型调用层（含 MockLLM，可离线验证）
-tools/base.py       工具基类（统一接口）
-tools/registry.py   工具注册表（加工具只改这里）
-tools/*.py          5 个具体工具
-data/sales.csv      演示数据
-output/             成品输出目录
+app.py                  命令行入口
+web_app.py              网页界面（标准库 http.server + SSE，零依赖）
+agent/
+  loop.py               ★ 主循环：规划 → 执行 → 结果回填（自己实现，未用任何 Agent 框架）
+  prompts.py            系统提示词
+llm/client.py           大模型调用层 + MockLLM（离线演示）
+tools/
+  base.py               工具基类（统一接口）
+  registry.py           工具注册表（加工具只改这里）
+  travel_tools.py       筛景点 / 交通对比 / 预算 / 排程 / 预算图
+  weather_tools.py      天气（联网 + 降级）
+  verify_tools.py       导出前自检
+  doc_tools.py          Word 导出（支持插图）
+data/
+  spots.csv             景点库（城市/名称/区域/门票/时长/标签/季节/预约）
+  cities.csv            城市坐标（用于算距离与天气）
+  routes.csv            热门线路参考价（用于校准票价估算）
+  transport_rates.csv   各交通方式单价系数
+docs/                   设计文档、改进记录、答辩素材
+output/                 成品输出（已 gitignore）
 ```
 
 ## 设计要点
 
-- **主循环自己实现**：没有使用 LangChain / CrewAI / AutoGen 等任何 Agent 框架，`agent/loop.py` 就是"规划→执行"的完整循环。
-- **工具插件化**：所有工具继承 `tools/base.py` 的 `Tool`，新增工具只需新建文件并在 `tools/registry.py` 注册，主循环无需改动。
-- **失败可自愈**：工具异常被转换为 `[错误] ...` 字符串回填给模型，模型可据此修正参数重试。
-- **过程可见**：主循环通过事件回调 `emit(kind, data)` 输出每一步，命令行实时打印，后续可接前端界面。
+- **主循环自己实现**：`agent/loop.py` 里就是"问模型 → 解析工具调用 → 执行 → 结果回填"的循环，没有使用 LangChain / CrewAI / AutoGen 等框架。
+- **显式计划**：模型第一轮先输出 `<plan>步骤1 | 步骤2</plan>`，主循环解析后推给界面，渲染成会打勾的待办清单。
+- **工具插件化**：所有工具继承 `tools/base.py` 的 `Tool`，新增工具只需新建文件并在 `registry.py` 注册，主循环不动。
+- **失败自愈**：工具异常统一转成 `[错误] ...` 字符串回填给模型，模型据此修正参数重试；`max_steps=12` 兜底。
+- **确定性自检**：`verify_plan` 用代码核对金额与换算（模型自查不可靠），导出前必须通过。
+- **降级设计**：天气接口失败不影响主流程；门票字段为空按 0 元处理并在自检时提示。
+- **票价可解释**：里程 × 单价系数，并用 15 条真实线路校准，输出为参考区间而非实时票价。
+
+## 网页界面
+
+- 输入任务 → 实时看到"执行计划"打勾、状态行滚动
+- 完成后**结果与成品置顶**，执行过程折叠为可展开详情
+- 成品图片（时间轴、预算图）直接内联预览，可下载
 
 ## 离线演示
 
-`python app.py --mock` 使用写死的假模型，不消耗 token、不依赖网络，可直接演示完整链路。
+```powershell
+python app.py --mock
+```
+
+使用写死的演示剧本，不消耗 API、不依赖网络，可完整展示"一句话 → 成品"链路。
+
+## 已知限制
+
+- 票价是参考估算，不是实时票价（12306 无公开接口）
+- 北京 / 西安 / 成都 的景点门票与时长尚待人工补齐
+- 计划清单的勾选按工具调用次数推进，不保证与语义严格对齐

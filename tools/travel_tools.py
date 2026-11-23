@@ -70,6 +70,40 @@ def _split_tags(text: str) -> list[str]:
     return [t.strip() for t in str(text).replace("|", ",").replace("、", ",").split(",") if t.strip()]
 
 
+def estimate_route(origin: str, destination: str) -> dict:
+    """估算两城之间的里程与高铁参考价（供自检工具复核用）。
+
+    返回 {"km": 实际里程估算, "price": 高铁人均单程, "minutes": 高铁时长}
+    """
+    cities = {r["城市"].strip(): r for r in _read_csv("cities.csv")}
+    rates = {r["方式"].strip(): r for r in _read_csv("transport_rates.csv")}
+    routes = _read_csv("routes.csv")
+
+    for name in (origin, destination):
+        if name.strip() not in cities:
+            raise ValueError(f"没有城市「{name}」的坐标数据")
+
+    o, d = cities[origin.strip()], cities[destination.strip()]
+    straight = haversine(float(o["纬度"]), float(o["经度"]), float(d["纬度"]), float(d["经度"]))
+    km = straight * 1.2
+
+    row = rates.get("高铁G")
+    g_rate = _num(row["单价元每公里"]) if row else 0.45
+    g_fixed = _num(row["固定费"]) if row else 0.0
+    price = round((g_rate * km + g_fixed) / 5) * 5
+    minutes = km / 200 * 60
+
+    for r in routes:
+        if (r["出发"].strip() == origin.strip()
+                and r["到达"].strip() == destination.strip()
+                and r["方式"].strip() == "高铁"):
+            price = _num(r["参考价"], price)
+            minutes = _num(r["参考时长"], minutes)
+            break
+
+    return {"km": km, "price": price, "minutes": minutes}
+
+
 def _clock(minutes: float) -> str:
     """把「从 0 点起的分钟数」格式化成 HH:MM。"""
     total = int(round(minutes))
