@@ -113,22 +113,22 @@ class PrepareChecklist(Tool):
         rows.append(("卫生", "免洗洗手液", "户外就餐前"))
         rows.append(("卫生", "口罩 2~3 个", "人多场所"))
 
+        # 按类别合并成"标签：物品"的列表（不用表格，导出时标签会加粗）
+        grouped: dict[str, list[str]] = {}
+        for cat, item, _desc in rows:
+            grouped.setdefault(cat, []).append(item)
+
         lines = [f"{city} {days} 天出行准备清单", ""]
         if note:
             lines.append(f"依据：{note}")
             lines.append("")
 
-        lines.append("| 类别 | 物品 | 说明 |")
-        lines.append("| --- | --- | --- |")
-        last_cat = None
-        for cat, item, desc in rows:
-            if cat != last_cat:
-                last_cat = cat
-            lines.append(f"| {cat} | {item} | {desc} |")
+        for cat, items in grouped.items():
+            lines.append(f"- **{cat}**：{'、'.join(items)}")
 
         lines.append("")
         lines.append(
-            f"共 {len(rows)} 项。建议出发前一晚按清单逐项打勾；"
+            f"以上共 {len(rows)} 项。建议出发前一晚按清单逐项打勾；"
             "证件、充电宝、常用药随身放，不要放托运箱。"
         )
         return "\n".join(lines)

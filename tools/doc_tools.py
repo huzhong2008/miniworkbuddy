@@ -49,6 +49,32 @@ def _shade_cell(cell, hex_fill: str) -> None:
     tc_pr.append(shd)
 
 
+def _add_rich_paragraph(doc, text: str, bullet: bool = False):
+    """写一个段落，支持 **粗体** 片段。
+
+    粗体片段用微软雅黑（无衬线、加粗），正文用宋体（有衬线）——
+    这样"证件"这类标签和后面的内容在字体上就能区分开。
+    """
+    from docx.shared import Pt
+
+    para = doc.add_paragraph(style="List Bullet" if bullet else None)
+    parts = re.split(r"(\*\*.+?\*\*)", text)
+    for part in parts:
+        if not part:
+            continue
+        if part.startswith("**") and part.endswith("**") and len(part) > 4:
+            run = para.add_run(part[2:-2])
+            _set_run_font(run, "微软雅黑", "微软雅黑", 10.5)
+            run.font.bold = True
+            run.font.size = Pt(10.5)
+        else:
+            run = para.add_run(part)
+            _set_run_font(run, "Calibri", "宋体", 10.5)
+            run.font.bold = False
+            run.font.size = Pt(10.5)
+    return para
+
+
 def _add_table(doc, rows: list[list[str]]) -> None:
     """把 Markdown 表格渲染成 Word 表格：表头浅底加粗，正文小一号。"""
     from docx.shared import Pt
@@ -231,9 +257,9 @@ class ExportDocx(Tool):
             elif line.startswith("# "):
                 doc.add_heading(line[2:].strip(), level=1)
             elif line.startswith("- "):
-                doc.add_paragraph(line[2:].strip(), style="List Bullet")
+                _add_rich_paragraph(doc, line[2:].strip(), bullet=True)
             else:
-                doc.add_paragraph(line.strip())
+                _add_rich_paragraph(doc, line.strip())
             idx += 1
 
         doc.save(target)
