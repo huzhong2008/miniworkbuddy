@@ -23,3 +23,7 @@ tmp/
 # 系统
 .DS_Store
 Thumbs.db
+
+# 本地备份
+*.bak
+
