@@ -271,7 +271,7 @@ PAGE = """
       <h1>MiniWorkBuddy</h1>
       <p class="sub">一句话 → 自动拆步骤 → 调用工具 → 交出一份可执行的行程方案</p>
     </div>
-    <button id="cfgBtn" class="cfg-btn">⚙ 设置</button>
+    <button id="cfgBtn" class="cfg-btn">⚙ 选择大模型</button>
   </header>
 
   <div class="caps">
@@ -311,7 +311,7 @@ PAGE = """
 
   <div class="mask" id="cfgMask">
     <div class="dialog">
-      <div class="dlg-title">设置大模型 API Key</div>
+      <div class="dlg-title">选择大模型</div>
       <div class="dlg-hint" id="cfgHint">正在读取当前配置…</div>
 
       <label class="fld">
