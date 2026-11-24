@@ -26,4 +26,5 @@ Thumbs.db
 
 # 本地备份
 *.bak
-
+# 用户的个人偏好（本地生成，不进仓库）
+data/profile.json
