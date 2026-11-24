@@ -1,4 +1,4 @@
-# Create a desktop shortcut with a custom icon.
+﻿# Create a desktop shortcut with a custom icon.
 # Called by the installer .bat, or run directly with:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File install_shortcut.ps1
 #
@@ -12,7 +12,7 @@ $desktop = [Environment]::GetFolderPath("Desktop")
 $lnk = Join-Path $desktop "TripCraft.lnk"
 
 $startBat = Join-Path $root "start.bat"
-$icon = Join-Path $root "assets\app.ico"
+$icon = Join-Path $root "assets\tripcraft.ico"
 
 if (-not (Test-Path $startBat)) {
     Write-Host "[x] start.bat not found next to this script." -ForegroundColor Red
@@ -29,7 +29,7 @@ $shortcut.WindowStyle = 7          # 7 = minimized; the user only needs the brow
 if (Test-Path $icon) {
     $shortcut.IconLocation = $icon
 } else {
-    Write-Host "[!] assets\app.ico not found, using default icon." -ForegroundColor Yellow
+    Write-Host "[!] assets\tripcraft.ico not found, using default icon." -ForegroundColor Yellow
 }
 $shortcut.Save()
 
