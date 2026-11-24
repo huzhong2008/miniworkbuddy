@@ -106,7 +106,7 @@ class GetWeather(Tool):
         # 最多尝试 2 次（短暂抖动时第二次往往能成）
         for attempt in range(2):
             try:
-                request = urllib.request.Request(url, headers={"User-Agent": "MiniWorkBuddy/1.0"})
+                request = urllib.request.Request(url, headers={"User-Agent": "TripCraft/1.0"})
                 with urllib.request.urlopen(request, timeout=self.TIMEOUT) as resp:
                     payload = json.loads(resp.read().decode("utf-8"))
                 break

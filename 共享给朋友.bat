@@ -1,10 +1,10 @@
 @echo off
 chcp 65001 >nul
-title MiniWorkBuddy - 共享模式
+title 途策 TripCraft - 共享模式
 cd /d "%~dp0"
 
 echo ==========================================================
-echo   MiniWorkBuddy 共享模式
+echo   途策 TripCraft 共享模式
 echo ==========================================================
 echo.
 echo   启动后下面会显示一个 "局域网访问" 地址，

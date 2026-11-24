@@ -1,4 +1,4 @@
-"""MiniWorkBuddy 网页界面（零依赖版）。
+"""途策 TripCraft 网页界面（零依赖版）。
 
 只用了 Python 标准库，不需要 pip install 任何东西：
     python web_app.py
@@ -105,7 +105,7 @@ def fetch_models(base_url: str, api_key: str) -> list[str]:
     import urllib.request
 
     url = (base_url or "https://api.deepseek.com").rstrip("/") + "/models"
-    headers = {"User-Agent": "MiniWorkBuddy/1.0"}
+    headers = {"User-Agent": "TripCraft/1.0"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     request = urllib.request.Request(url, headers=headers)
@@ -186,7 +186,7 @@ PAGE = """
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="{{FAVICON}}">
-<title>MiniWorkBuddy · 一句话 → 行程方案</title>
+<title>途策 TripCraft · 一句话 → 行程方案</title>
 <style>
   :root{
     --bg:#f5f7fa; --card:#ffffff; --text:#1f2937; --muted:#6b7280;
@@ -354,9 +354,9 @@ PAGE = """
 <body>
 <div class="wrap">
   <header>
-    <img src="{{FAVICON}}" alt="MiniWorkBuddy">
+    <img src="{{FAVICON}}" alt="途策 TripCraft">
     <div>
-      <h1>MiniWorkBuddy</h1>
+      <h1>途策 TripCraft</h1>
       <p class="sub">一句话 → 自动拆步骤 → 调用工具 → 交出一份可执行的行程方案</p>
     </div>
     <button id="cfgBtn" class="cfg-btn">⚙ 选择大模型</button>

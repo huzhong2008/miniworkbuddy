@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title 安装 MiniWorkBuddy 快捷方式
+title 安装「途策 TripCraft」快捷方式
 cd /d "%~dp0"
 
 echo ==========================================

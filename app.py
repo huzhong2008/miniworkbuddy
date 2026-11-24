@@ -1,4 +1,4 @@
-"""MiniWorkBuddy 入口（命令行版）。
+"""途策 TripCraft 入口（命令行版）。
 
 用法：
     python app.py --tools                             # 看有哪些工具
@@ -65,7 +65,7 @@ def main() -> int:
         except Exception:
             pass
 
-    parser = argparse.ArgumentParser(description="MiniWorkBuddy —— 一句话 → 成品")
+    parser = argparse.ArgumentParser(description="途策 TripCraft —— 一句话 → 成品")
     parser.add_argument("task", nargs="?", help="要完成的任务，例如：把 data/sales.csv 整理成报告")
     parser.add_argument("--mock", action="store_true", help="用假模型跑通主循环，不需要 API key")
     parser.add_argument("--tools", action="store_true", help="列出所有可用工具")

@@ -9,7 +9,7 @@ $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $desktop = [Environment]::GetFolderPath("Desktop")
-$lnk = Join-Path $desktop "MiniWorkBuddy.lnk"
+$lnk = Join-Path $desktop "TripCraft.lnk"
 
 $startBat = Join-Path $root "start.bat"
 $icon = Join-Path $root "assets\app.ico"
@@ -24,7 +24,7 @@ $shortcut = $shell.CreateShortcut($lnk)
 $shortcut.TargetPath = "cmd.exe"
 $shortcut.Arguments = '/c "' + $startBat + '"'
 $shortcut.WorkingDirectory = $root
-$shortcut.Description = "MiniWorkBuddy"
+$shortcut.Description = "TripCraft"
 $shortcut.WindowStyle = 7          # 7 = minimized; the user only needs the browser
 if (Test-Path $icon) {
     $shortcut.IconLocation = $icon
@@ -35,7 +35,7 @@ $shortcut.Save()
 
 if (Test-Path $lnk) {
     Write-Host ""
-    Write-Host "[OK] Desktop shortcut created: MiniWorkBuddy" -ForegroundColor Green
+    Write-Host "[OK] Desktop shortcut created: TripCraft" -ForegroundColor Green
     Write-Host "     Double-click it to start (browser opens automatically)."
     Write-Host ""
     exit 0
