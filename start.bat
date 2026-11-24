@@ -8,6 +8,7 @@ echo   途策 TripCraft 启动中...
 echo ==========================================
 echo.
 
+set "MINIWORKBUDDY_NO_BROWSER=1"
 start "途策-Server" /min cmd /c "python web_app.py"
 ping -n 4 127.0.0.1 >nul
 start "" http://127.0.0.1:8000/

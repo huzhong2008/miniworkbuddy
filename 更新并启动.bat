@@ -23,6 +23,7 @@ if errorlevel 1 (
 echo ==========================================
 echo   2. 正在重启服务...
 echo ==========================================
+set "MINIWORKBUDDY_NO_BROWSER=1"
 start "途策-Server" /min cmd /c "python web_app.py"
 ping -n 4 127.0.0.1 >nul
 start "" http://127.0.0.1:8000/
