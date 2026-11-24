@@ -1085,13 +1085,14 @@ PAGE_V2 = """
   .bar-row .tr{height:7px;border-radius:999px;background:rgba(255,255,255,.09);overflow:hidden}
   .bar-row .tr i{display:block;height:100%;border-radius:999px;
     background:linear-gradient(90deg,#3b82f6,#60a5fa)}
-  .st-days{display:flex;align-items:flex-end;gap:8px;height:98px}
-  .st-day{flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;
-    height:100%;justify-content:flex-end}
-  .st-day .col{width:100%;border-radius:6px 6px 3px 3px;
-    background:linear-gradient(180deg,#60a5fa,#3b82f6);min-height:6px}
-  .st-day .val{font-size:10px;color:#9fb6d2}
-  .st-day .cap{font-size:10.5px;color:var(--dim)}
+  .st-days{position:relative}
+  .st-days svg{width:100%;height:auto;display:block;overflow:visible}
+  .st-days .axis{stroke:rgba(255,255,255,.09);stroke-width:1}
+  .st-days .grid{stroke:rgba(255,255,255,.06);stroke-width:1;stroke-dasharray:3 4}
+  .st-days .ln{fill:none;stroke:#60a5fa;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+  .st-days .dot{fill:#0f1a2c;stroke:#60a5fa;stroke-width:2}
+  .st-days .vtext{fill:#cfe0f5;font-size:9.5px;text-anchor:middle}
+  .st-days .dtext{fill:#6f8099;font-size:9.5px;text-anchor:middle}
   .st-actions{display:flex;gap:8px;margin-top:auto;flex-wrap:wrap;padding-top:6px}
   .st-actions .ghost{flex:1;font-size:12.5px;padding:9px 8px;text-align:center;text-decoration:none}
 
@@ -1429,6 +1430,57 @@ function renderResult(files, runId) {
   });
 }
 
+/* ---------- 每日安排折线图（纯 SVG，无第三方库） ---------- */
+function drawLineChart(dayList) {
+  const W = 268, H = 108;
+  const padL = 16, padR = 16, padT = 16, padB = 20;
+  const innerW = W - padL - padR;
+  const innerH = H - padT - padB;
+
+  const values = dayList.map(function (d) { return d.minutes || 0; });
+  const maxV = Math.max.apply(null, values.concat([1]));
+  const top = Math.ceil(maxV / 60) * 60;
+  const n = values.length;
+
+  function xAt(i) { return n > 1 ? padL + innerW * i / (n - 1) : padL + innerW / 2; }
+  function yAt(v) { return padT + innerH - (v / top) * innerH; }
+
+  const parts = [];
+  parts.push('<svg viewBox="0 0 ' + W + ' ' + H + '" >');
+  parts.push('<defs><linearGradient id="areaG" x1="0" y1="0" x2="0" y2="1">'
+    + '<stop offset="0" stop-color="#3b82f6" stop-opacity="0.38"/>'
+    + '<stop offset="1" stop-color="#3b82f6" stop-opacity="0"/></linearGradient></defs>');
+
+  // 横向网格与刻度
+  [0, 0.5, 1].forEach(function (r) {
+    const v = top * r;
+    const y = yAt(v);
+    parts.push('<line class="grid" x1="' + padL + '" y1="' + y + '" x2="' + (W - padR) + '" y2="' + y + '"/>');
+    parts.push('<text class="dtext" x="' + (padL - 2) + '" y="' + (y + 3) + '" text-anchor="end">' + Math.round(v) + '</text>');
+  });
+  parts.push('<line class="axis" x1="' + padL + '" y1="' + (H - padB) + '" x2="' + (W - padR) + '" y2="' + (H - padB) + '"/>');
+
+  // 折线与面积
+  let line = '';
+  for (let i = 0; i < n; i++) {
+    line += (i === 0 ? 'M' : 'L') + xAt(i).toFixed(1) + ',' + yAt(values[i]).toFixed(1) + ' ';
+  }
+  parts.push('<path d="' + line + 'L' + xAt(n - 1).toFixed(1) + ',' + (H - padB)
+    + ' L' + xAt(0).toFixed(1) + ',' + (H - padB) + ' Z" fill="url(#areaG)"/>');
+  parts.push('<path class="ln" d="' + line + '"/>');
+
+  // 数据点与标签
+  for (let i = 0; i < n; i++) {
+    const x = xAt(i), y = yAt(values[i]);
+    parts.push('<circle class="dot" cx="' + x + '" cy="' + y + '" r="3"/>');
+    parts.push('<text class="vtext" x="' + x + '" y="' + (y - 7) + '">' + values[i] + '</text>');
+    parts.push('<text class="dtext" x="' + x + '" y="' + (H - 6) + '">D' + (dayList[i].index || (i + 1)) + '</text>');
+  }
+
+  parts.push('</svg>');
+  return parts.join('');
+}
+
 /* ---------- 右侧统计栏 ---------- */
 function renderStats(s) {
   const it = s && s.itinerary;
@@ -1463,19 +1515,7 @@ function renderStats(s) {
   }
 
   if (it && it.day_list && it.day_list.length) {
-    const box = $('stDays');
-    box.innerHTML = '';
-    const mins = it.day_list.map(function (d) { return d.minutes; });
-    const max = Math.max.apply(null, mins.concat([1]));
-    it.day_list.forEach(function (d) {
-      const wrap = document.createElement('div'); wrap.className = 'st-day';
-      const val = document.createElement('div'); val.className = 'val'; val.textContent = d.minutes;
-      const col = document.createElement('div'); col.className = 'col';
-      col.style.height = Math.max(8, Math.round(d.minutes / max * 58)) + 'px';
-      const cap = document.createElement('div'); cap.className = 'cap'; cap.textContent = 'D' + d.index;
-      wrap.appendChild(val); wrap.appendChild(col); wrap.appendChild(cap);
-      box.appendChild(wrap);
-    });
+    $('stDays').innerHTML = drawLineChart(it.day_list);
   }
 
   const doc = lastFiles.filter(function (f) { return f.name.toLowerCase().slice(-5) === '.docx'; })[0];
@@ -1728,6 +1768,12 @@ setState('input');
 </body>
 </html>
 """
+
+
+
+
+
+
 
 
 
