@@ -155,24 +155,34 @@ PROFILE_TAGS = ["不吃辣", "少吃肉", "节奏慢", "少走路", "预算优�
 
 
 def load_profile() -> dict:
-    """用户长期偏好（跨会话、跨浏览器都在，存在 data/profile.json）。"""
+    """用户长期偏好（跨会话、跨浏览器都在，存在 data/profile.json）。
+
+    tags   = 预设标签（受白名单约束）
+    custom = 用户自己写的偏好（自由文本，最多 10 条）
+    """
     try:
         data = json.loads(PROFILE_FILE.read_text(encoding="utf-8"))
         tags = [t for t in (data.get("tags") or []) if t in PROFILE_TAGS]
-        return {"tags": tags, "note": str(data.get("note") or "")}
+        custom = [str(x).strip() for x in (data.get("custom") or []) if str(x).strip()][:10]
+        return {"tags": tags, "custom": custom}
     except Exception:
-        return {"tags": [], "note": ""}
+        return {"tags": [], "custom": []}
 
 
 def save_profile(payload: dict) -> dict:
     tags = [t for t in (payload.get("tags") or []) if t in PROFILE_TAGS]
-    note = str(payload.get("note") or "").strip()[:100]
+    custom = []
+    for item in payload.get("custom") or []:
+        text = str(item).strip()[:16]
+        if text and text not in custom:
+            custom.append(text)
+    custom = custom[:10]
     PROFILE_FILE.parent.mkdir(parents=True, exist_ok=True)
     PROFILE_FILE.write_text(
-        json.dumps({"tags": tags, "note": note}, ensure_ascii=False, indent=2),
+        json.dumps({"tags": tags, "custom": custom}, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    return {"tags": tags, "note": note}
+    return {"tags": tags, "custom": custom}
 
 
 def fetch_models(base_url: str, api_key: str) -> list[str]:
@@ -1001,6 +1011,15 @@ PAGE_V2 = """
   .chip.must .x{margin-left:7px;color:#9db8e0;font-weight:700}
   .prefrow{margin-top:12px}
   .preflabel{font-size:11.5px;color:var(--dim)}
+  .customrow{margin-top:10px}
+  .customrow input{
+    width:100%;padding:9px 13px;border-radius:9px;border:1px dashed var(--stroke-2);
+    background:rgba(9,16,28,.45);color:var(--text);font:inherit;font-size:12.5px;
+  }
+  .customrow input::placeholder{color:#6d8099}
+  .customrow input:focus{outline:none;border-color:rgba(59,130,246,.6);border-style:solid}
+  .chip.custom{background:rgba(168,85,247,.16);border-color:rgba(168,85,247,.45);color:#e9d5ff}
+  .chip.custom .x{margin-left:7px;color:#c4a5e8;font-weight:700}
   .chip.pref{opacity:.55}
   .chip.pref.on{opacity:1;background:rgba(59,130,246,.2);border-color:rgba(59,130,246,.55);color:#dbeafe}
   .refine{display:flex;gap:10px;margin-top:18px}
@@ -1235,6 +1254,10 @@ PAGE_V2 = """
       <div class="prefrow">
         <span class="preflabel">偏好（点一下记住，下次自动生效）</span>
         <div class="chips" id="prefChips"></div>
+        <div class="customrow">
+          <input id="customPref" placeholder="自定义偏好，按回车添加（例如：不吃香菜 / 想泡温泉 / 预算别超过2000）">
+        </div>
+        <div class="chips" id="customChips"></div>
       </div>
       <div class="controls">
         <label class="switch">
@@ -1666,6 +1689,14 @@ $('mustInput').addEventListener('keydown', function (e) {
 /* ---------- 偏好记忆 ---------- */
 const PROFILE_TAGS = ['不吃辣', '少吃肉', '节奏慢', '少走路', '预算优先', '带孩子', '爱拍照'];
 let prefs = [];
+let customPrefs = [];
+
+function saveProfile() {
+  fetch('/profile', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ tags: prefs, custom: customPrefs })
+  }).catch(function () {});
+}
 
 function renderPrefs() {
   const box = $('prefChips');
@@ -1680,18 +1711,50 @@ function renderPrefs() {
       if (prefs.indexOf(tag) >= 0) { prefs = prefs.filter(function (x) { return x !== tag; }); }
       else { prefs.push(tag); }
       renderPrefs();
-      fetch('/profile', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tags: prefs })
-      }).catch(function () {});
+      saveProfile();
     };
     box.appendChild(chip);
   });
 }
 
+function renderCustom() {
+  const box = $('customChips');
+  box.innerHTML = '';
+  customPrefs.forEach(function (text, i) {
+    const chip = document.createElement('span');
+    chip.className = 'chip custom';
+    chip.textContent = text;
+    const x = document.createElement('span');
+    x.className = 'x';
+    x.textContent = '×';
+    chip.appendChild(x);
+    chip.title = '点击移除';
+    chip.onclick = function () {
+      customPrefs.splice(i, 1);
+      renderCustom();
+      saveProfile();
+    };
+    box.appendChild(chip);
+  });
+}
+
+$('customPref').addEventListener('keydown', function (e) {
+  if (e.key !== 'Enter') return;
+  e.preventDefault();
+  const v = this.value.trim().slice(0, 16);
+  if (v && customPrefs.indexOf(v) < 0 && customPrefs.length < 10) {
+    customPrefs.push(v);
+    renderCustom();
+    saveProfile();
+  }
+  this.value = '';
+});
+
 fetch('/profile').then(function (r) { return r.json(); }).then(function (d) {
   prefs = d.tags || [];
+  customPrefs = d.custom || [];
   renderPrefs();
+  renderCustom();
 }).catch(function () { renderPrefs(); });
 
 /* ---------- 开始规划 ---------- */
@@ -1979,6 +2042,9 @@ setState('input');
 
 
 
+
+
+
 def list_outputs(since: float | None = None) -> list[dict]:
     """列出 output/ 里"能给用户看"的成品。
 
@@ -2118,7 +2184,8 @@ class Handler(BaseHTTPRequestHandler):
             task = f"{task}\n（上一版存档 id：{ref}；如需增删景点请调用 revise_plan）"
 
         # 偏好记忆：长期生效，拼进 system prompt
-        preferences = load_profile().get("tags") or []
+        profile = load_profile()
+        preferences = list(profile.get("tags") or []) + list(profile.get("custom") or [])
 
         started = __import__("time").time()
 
