@@ -526,6 +526,33 @@ class EstimateBudget(Tool):
 
 # ---------------------------------------------------------------- plan_itinerary
 
+def _resolve_must(city: str, name: str, spots: list[dict], foods: list[dict]) -> dict:
+    """把用户指定的地点解析成可排程的条目。
+
+    优先级：景点库 → 美食库 → 自定义（区域未知，位置需用户自行确认）。
+    """
+    for r in spots:
+        if name in r["名称"] or r["名称"] in name:
+            item = dict(r)
+            item["_must"] = True
+            return item
+    for f in foods:
+        if name in f["名称"] or f["名称"] in name:
+            return {
+                "城市": city, "名称": f["名称"], "区域": f.get("_区域", ""),
+                "门票": "0", "建议时长": "60", "置信度": "已核", "标签": "美食",
+                "适合季节": "全年", "需预约": "否",
+                "备注": f"你指定的店铺（人均约 {f.get('_人均', 0):.0f} 元）",
+                "_price": 0.0, "_minutes": 60, "_tags": ["美食"], "_score": 0, "_must": True,
+            }
+    return {
+        "城市": city, "名称": name, "区域": "", "门票": "0", "建议时长": "60",
+        "置信度": "待填", "标签": "指定", "适合季节": "全年", "需预约": "否",
+        "备注": "你自定义的地点，位置与开放时间请自行确认",
+        "_price": 0.0, "_minutes": 60, "_tags": ["指定"], "_score": 0, "_must": True,
+    }
+
+
 class PlanItinerary(Tool):
     name = "plan_itinerary"
     description = (
@@ -539,6 +566,13 @@ class PlanItinerary(Tool):
             "days": {"type": "integer", "description": "天数"},
             "pace": {"type": "string", "description": "节奏：紧凑 / 悠闲，默认 舒适"},
             "tags": {"type": "string", "description": "偏好标签，多个用 | 分隔，可不填"},
+            "must_visit": {
+                "type": "string",
+                "description": (
+                    "用户点名要求去的具体地点（店铺名或景点名），多个用逗号分隔。"
+                    "只填用户明确说要去的地方，不要自己编。"
+                ),
+            },
         },
         "required": ["city", "days"],
     }
@@ -549,7 +583,8 @@ class PlanItinerary(Tool):
         "悠闲": {"max_minutes": 240, "max_spots": 2},
     }
 
-    def run(self, city: str, days: int, pace: str = "舒适", tags: str = "") -> str:
+    def run(self, city: str, days: int, pace: str = "舒适", tags: str = "",
+            must_visit: str = "") -> str:
         days = max(1, int(_num(days, 3)))
         rule = self.PACE.get(str(pace).strip(), self.PACE["舒适"])
         wanted = _split_tags(tags)
@@ -624,6 +659,37 @@ class PlanItinerary(Tool):
         lines = [f"{city} {days} 天行程（{pace}节奏，偏好：{tags or '不限'}）", ""]
         notes = _notes_map()
         foods = _food_rows(city)
+
+        # 用户指定的必去地点：优先塞进"同区域的那一天"，否则塞进当天最闲的一天
+        placed: list[tuple[str, int, str]] = []
+        if must_visit:
+            for raw in _split_tags(must_visit):
+                name = raw.strip()
+                if not name:
+                    continue
+                item = _resolve_must(city, name, rows, foods)
+                target = None
+                if item["区域"]:
+                    for idx, day in enumerate(itinerary):
+                        if any(s["区域"] == item["区域"] for s in day):
+                            target = idx
+                            break
+                if target is None:
+                    target = min(range(days), key=lambda idx: sum(s["_minutes"] for s in itinerary[idx]))
+                if all(s["名称"] != item["名称"] for s in itinerary[target]):
+                    itinerary[target].insert(0, item)
+                placed.append((item["名称"], target + 1, item.get("备注", "")))
+            if placed:
+                lines.append("## 你指定的地点")
+                lines.append("")
+                lines.append("| 地点 | 安排到 | 说明 |")
+                lines.append("| --- | --- | --- |")
+                for nm, day_no, tip in placed:
+                    lines.append(f"| {nm} | 第 {day_no} 天 | {tip} |")
+                lines.append("")
+                lines.append("成品里请保留这些地点，并在对应那天用 ★ 标出（表示用户指定）。")
+                lines.append("")
+
         used_foods: set[str] = set()
         food_lines: list[tuple[int, str, list[str]]] = []
         total_ticket = 0.0
@@ -632,7 +698,7 @@ class PlanItinerary(Tool):
             if not day:
                 lines.append(f"Day{i}：暂无可安排景点（景点数不足）")
                 continue
-            areas = {s["区域"] for s in day}
+            areas = {s["区域"] for s in day if s["区域"].strip()}
             minutes = sum(s["_minutes"] for s in day)
             price = sum(s["_price"] for s in day)
             total_ticket += price
@@ -646,7 +712,7 @@ class PlanItinerary(Tool):
             total_transfer_cost += move_cost
 
             move_text = f"，含路上约 {move_minutes} 分钟" if transfers else ""
-            lines.append(f"### Day{i}｜{'、'.join(sorted(areas))}")
+            lines.append(f"### Day{i}｜{'、'.join(sorted(areas)) if areas else '你指定的地点'}")
             lines.append(
                 f"{' · '.join(s['名称'] for s in day)}｜游览约 {minutes // 60} 小时{move_text}，"
                 f"{'门票免费' if price == 0 else f'门票 {price:.0f} 元/人'}"
@@ -663,7 +729,8 @@ class PlanItinerary(Tool):
                 else:
                     next_text = "—"
                 lines.append(
-                    f"| {s['名称']} | {s['_minutes']} 分钟 | {price_text} | {note} | {next_text} |"
+                    f"| {'★ ' if s.get('_must') else ''}{s['名称']} | {s['_minutes']} 分钟 "
+                    f"| {price_text} | {note} | {next_text} |"
                 )
             lines.append("")
             if len(areas) == 1:

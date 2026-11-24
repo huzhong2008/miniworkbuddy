@@ -27,6 +27,9 @@ SYSTEM_PROMPT = """你是 MiniWorkBuddy，一个旅行规划助手。你在本�
 3. compare_transport 比较交通（用户给了出发地时）
 4. get_weather 查目的地未来 3 天天气
 5. plan_itinerary 排每日行程
+   · 用户点名了具体店铺/景点（如「想去楼外楼」「一定要去灵隐寺」）时，
+     把这些名字填进 must_visit，多个用逗号分隔；工具会优先排进同区域的那一天
+   · 没点名就不要编，留空
 6. estimate_budget 汇总预算：transport 传「2 人往返」列，tickets 传人均门票，
    intra_city 传 plan_itinerary 给出的「景点间市内交通」金额
 7. make_budget_chart 画预算构成图

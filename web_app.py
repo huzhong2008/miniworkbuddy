@@ -915,6 +915,15 @@ PAGE_V2 = """
   textarea:focus{outline:none;border-color:rgba(59,130,246,.7);box-shadow:0 0 0 3px rgba(59,130,246,.16)}
 
   .chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+  .mustrow{margin-top:12px}
+  .mustrow input{
+    width:100%;padding:10px 14px;border-radius:10px;border:1px solid var(--stroke);
+    background:rgba(9,16,28,.5);color:var(--text);font:inherit;font-size:13px;
+  }
+  .mustrow input::placeholder{color:#6d8099}
+  .mustrow input:focus{outline:none;border-color:rgba(59,130,246,.6)}
+  .chip.must{background:rgba(59,130,246,.18);border-color:rgba(59,130,246,.5);color:#dbeafe}
+  .chip.must .x{margin-left:7px;color:#9db8e0;font-weight:700}
   .chip{
     font-size:12.5px;padding:7px 13px;border-radius:999px;cursor:pointer;user-select:none;
     background:rgba(255,255,255,.06);border:1px solid var(--stroke);color:#c6d5e8;
@@ -1131,6 +1140,10 @@ PAGE_V2 = """
       <div class="card-title"><span>描述你的行程</span><span id="toolBadge" style="font-size:11.5px;color:var(--dim)"></span></div>
       <textarea id="task" placeholder="输入出发地、目的地、天数、人数、预算和偏好&#10;例如：上海出发，杭州3天，两个人，预算3000，喜欢自然和人文"></textarea>
       <div class="chips" id="examples"></div>
+      <div class="mustrow">
+        <input id="mustInput" placeholder="想去的地方 / 想吃的店（可选），按回车添加，例如：楼外楼">
+      </div>
+      <div class="chips" id="mustChips"></div>
       <div class="controls">
         <label class="switch">
           <input type="checkbox" id="mock" checked>
@@ -1527,6 +1540,32 @@ function renderStats(s) {
   if (png) { $('stTimeline').href = '/output/' + encodeURIComponent(png.name); }
 }
 
+/* ---------- 必去地点 ---------- */
+let mustList = [];
+function renderMust() {
+  const box = $('mustChips');
+  box.innerHTML = '';
+  mustList.forEach(function (name, i) {
+    const chip = document.createElement('span');
+    chip.className = 'chip must';
+    chip.textContent = name;
+    const x = document.createElement('span');
+    x.className = 'x';
+    x.textContent = '×';
+    chip.appendChild(x);
+    chip.title = '点击移除';
+    chip.onclick = function () { mustList.splice(i, 1); renderMust(); };
+    box.appendChild(chip);
+  });
+}
+$('mustInput').addEventListener('keydown', function (e) {
+  if (e.key !== 'Enter') return;
+  e.preventDefault();
+  const v = this.value.trim();
+  if (v && mustList.indexOf(v) < 0) { mustList.push(v); renderMust(); }
+  this.value = '';
+});
+
 /* ---------- 开始规划 ---------- */
 function stopTimer() { if (ticker) { clearInterval(ticker); ticker = null; } }
 
@@ -1554,7 +1593,9 @@ $('run').onclick = function () {
   }, 100);
 
   const mode = $('mock').checked ? 'mock' : 'llm';
-  es = new EventSource('/run?task=' + encodeURIComponent(task) + '&mode=' + mode);
+  let url = '/run?task=' + encodeURIComponent(task) + '&mode=' + mode;
+  if (mustList.length) { url += '&must=' + encodeURIComponent(mustList.join(',')); }
+  es = new EventSource(url);
 
   es.onmessage = function (e) {
     const ev = JSON.parse(e.data);
@@ -1789,6 +1830,9 @@ setState('input');
 
 
 
+
+
+
 def list_outputs(since: float | None = None) -> list[dict]:
     """列出 output/ 里"能给用户看"的成品。
 
@@ -1901,6 +1945,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _run(self, query: dict):
         task = (query.get("task") or ["上海出发，杭州3天，两个人，预算3000"])[0]
+        must = (query.get("must") or [""])[0].strip()
+        if must:
+            # 把"用户点名要去的地点"拼进任务描述，模型据此调用 plan_itinerary(must_visit=...)
+            task = f"{task}（用户点名必去：{must}）"
         mode = (query.get("mode") or ["mock"])[0]
         started = __import__("time").time()
 
