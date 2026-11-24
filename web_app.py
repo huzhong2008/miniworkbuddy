@@ -1011,7 +1011,8 @@ PAGE_V2 = """
   .chip.must .x{margin-left:7px;color:#9db8e0;font-weight:700}
   .prefrow{margin-top:12px}
   .preflabel{font-size:11.5px;color:var(--dim)}
-  .customrow{margin-top:10px}
+  .customrow{margin-top:10px;display:none}
+  .customrow.show{display:block}
   .customrow input{
     width:100%;padding:9px 13px;border-radius:9px;border:1px dashed var(--stroke-2);
     background:rgba(9,16,28,.45);color:var(--text);font:inherit;font-size:12.5px;
@@ -1254,10 +1255,10 @@ PAGE_V2 = """
       <div class="prefrow">
         <span class="preflabel">偏好（点一下记住，下次自动生效）</span>
         <div class="chips" id="prefChips"></div>
-        <div class="customrow">
-          <input id="customPref" placeholder="自定义偏好，按回车添加（例如：不吃香菜 / 想泡温泉 / 预算别超过2000）">
-        </div>
         <div class="chips" id="customChips"></div>
+        <div class="customrow" id="customRow">
+          <input id="customPref" placeholder="写一条自己的偏好，回车保存（例如：不吃香菜 / 想泡温泉）">
+        </div>
       </div>
       <div class="controls">
         <label class="switch">
@@ -1736,9 +1737,24 @@ function renderCustom() {
     };
     box.appendChild(chip);
   });
+
+  // 「＋ 自定义」入口：点一下才展开输入框
+  if (customPrefs.length < 10) {
+    const add = document.createElement('span');
+    add.className = 'chip addcust';
+    add.textContent = '＋ 自定义';
+    add.title = '添加一条自己的偏好';
+    add.onclick = function () {
+      const row = $('customRow');
+      row.classList.toggle('show');
+      if (row.classList.contains('show')) { $('customPref').focus(); }
+    };
+    box.appendChild(add);
+  }
 }
 
 $('customPref').addEventListener('keydown', function (e) {
+  if (e.key === 'Escape') { this.value = ''; $('customRow').classList.remove('show'); return; }
   if (e.key !== 'Enter') return;
   e.preventDefault();
   const v = this.value.trim().slice(0, 16);
@@ -1748,6 +1764,7 @@ $('customPref').addEventListener('keydown', function (e) {
     saveProfile();
   }
   this.value = '';
+  $('customRow').classList.remove('show');
 });
 
 fetch('/profile').then(function (r) { return r.json(); }).then(function (d) {
@@ -2015,6 +2032,9 @@ setState('input');
 </body>
 </html>
 """
+
+
+
 
 
 
