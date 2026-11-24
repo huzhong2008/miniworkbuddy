@@ -1442,6 +1442,12 @@ $('run').onclick = function () {
   stopTimer();
   $('log').innerHTML = '';
   $('chain').innerHTML = '';
+  $('resCards').innerHTML = '';
+  $('stBudget').innerHTML = '';
+  $('stDays').innerHTML = '';
+  $('stTotal').textContent = '';
+  $('stTitle').textContent = '本次方案';
+  $('stSub').textContent = '生成中…';
   $('barFill').style.width = '0%';
   stepCount = 0; planSteps = [];
 
@@ -1491,7 +1497,13 @@ $('run').onclick = function () {
       $('processCard').open = false;
       $('run').disabled = false;
       $('run').textContent = '重新规划';
-      history.unshift({ task: task, ts: Date.now(), steps: stepCount });
+      const last = history[0];
+      const dup = last && last.task === task && (Date.now() - last.ts) < 300000;
+      if (!dup) {
+        history.unshift({ task: task, ts: Date.now(), steps: stepCount });
+      } else {
+        last.ts = Date.now();
+      }
       saveHistory();
       renderHistory();
       fetch('/stats').then(function (r) { return r.json(); }).then(renderStats).catch(function () {});
@@ -1666,20 +1678,30 @@ setState('input');
 
 
 
+
+
+
 def list_outputs(since: float | None = None) -> list[dict]:
-    """列出 output/ 里的成品。
+    """列出 output/ 里"能给用户看"的成品。
 
     since 给定时，只返回该时间点之后生成/修改的文件——
     避免把历史运行留下的成品混进"本次结果"里。
+
+    只列白名单后缀：itinerary.json / budget.json 是给界面读的中间数据，
+    不能当成品展示给用户（否则会出现一堆看不懂的 JSON 卡片）。
     """
     if not OUTPUT.exists():
         return []
+    allowed = {".docx", ".pdf", ".xlsx", ".pptx", ".png", ".jpg", ".jpeg", ".webp"}
     items = []
     for f in sorted(OUTPUT.iterdir()):
-        if f.is_file() and not f.name.startswith("."):
-            if since is not None and f.stat().st_mtime < since - 2:
-                continue
-            items.append({"name": f.name, "size": max(1, round(f.stat().st_size / 1024))})
+        if not (f.is_file() and not f.name.startswith(".")):
+            continue
+        if f.suffix.lower() not in allowed:
+            continue
+        if since is not None and f.stat().st_mtime < since - 2:
+            continue
+        items.append({"name": f.name, "size": max(1, round(f.stat().st_size / 1024))})
     return items
 
 
