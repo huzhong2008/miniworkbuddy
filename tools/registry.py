@@ -25,12 +25,14 @@ from .verify_tools import VerifyPlan
 from .notes_tools import SearchNotes
 from .food_tools import SearchFood
 from .prep_tools import PrepareChecklist
+from .revise_tools import RevisePlan
 
 _TOOL_LIST: list[Tool] = [
     SearchSpots(),
     CompareTransport(),
     EstimateBudget(),
     PlanItinerary(),
+    RevisePlan(),
     GetWeather(),
     SearchNotes(),
     SearchFood(),

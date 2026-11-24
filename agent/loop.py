@@ -64,14 +64,31 @@ def parse_arguments(raw) -> dict:
         return {}
 
 
-def run_agent(task: str, llm, max_steps: int = 18, emit: Emit | None = None) -> str:
+def build_preference_block(preferences: list[str] | None) -> str:
+    """把用户偏好拼成一段系统提示，长期生效。"""
+    tags = [p.strip() for p in (preferences or []) if str(p).strip()]
+    if not tags:
+        return ""
+    return (
+        "\n\n【用户长期偏好】" + "；".join(tags) + "。\n"
+        "这些偏好每一轮都要遵守：选景点时避开不符合的，排餐时避开忌口，"
+        "节奏偏好决定每天安排几个景点。成品里不需要专门解释偏好，自然体现即可。"
+    )
+
+
+def run_agent(task: str, llm, max_steps: int = 18, emit: Emit | None = None,
+              history: list[dict] | None = None,
+              preferences: list[str] | None = None) -> str:
     emit = emit or _noop
 
     # 对话历史：模型的"记忆"就是这个列表，每一步都往里面追加
+    # history 用于"接着上一版改"：由调用方传入 [user(上次任务), assistant(上次方案摘要)]
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": task},
+        {"role": "system", "content": SYSTEM_PROMPT + build_preference_block(preferences)},
     ]
+    if history:
+        messages.extend(history)
+    messages.append({"role": "user", "content": task})
     emit("start", {"task": task})
 
     plan_steps: list[str] = []

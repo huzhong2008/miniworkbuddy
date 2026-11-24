@@ -573,6 +573,14 @@ class PlanItinerary(Tool):
                     "只填用户明确说要去的地方，不要自己编。"
                 ),
             },
+            "exclude": {
+                "type": "string",
+                "description": "用户明确说不要去的景点，多个用逗号分隔（例如「第二天太满了，去掉城隍阁」）",
+            },
+            "max_spots": {
+                "type": "integer",
+                "description": "每天最多安排几个景点。用户要求「每天少排一个」「别太满」时传 2 或 1；不填按节奏默认值",
+            },
         },
         "required": ["city", "days"],
     }
@@ -584,10 +592,14 @@ class PlanItinerary(Tool):
     }
 
     def run(self, city: str, days: int, pace: str = "舒适", tags: str = "",
-            must_visit: str = "") -> str:
+            must_visit: str = "", exclude: str = "", max_spots: int = 0) -> str:
         days = max(1, int(_num(days, 3)))
-        rule = self.PACE.get(str(pace).strip(), self.PACE["舒适"])
+        rule = dict(self.PACE.get(str(pace).strip(), self.PACE["舒适"]))
+        if max_spots and int(max_spots) > 0:
+            # 用户要求"每天少排几个"，覆盖节奏默认值
+            rule["max_spots"] = max(1, int(max_spots))
         wanted = _split_tags(tags)
+        banned = {x.strip() for x in _split_tags(exclude) if x.strip()}
 
         rows = [r for r in _read_csv("spots.csv") if r["城市"].strip() == city.strip()]
         if not rows:
@@ -596,6 +608,8 @@ class PlanItinerary(Tool):
 
         pool = []
         for r in rows:
+            if r["名称"].strip() in banned:
+                continue
             r["_tags"] = _split_tags(r["标签"])
             r["_price"] = _num(r["门票"], 0)
             r["_minutes"] = int(_num(r["建议时长"], 90))

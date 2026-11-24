@@ -76,10 +76,11 @@ def load_stats(run_id: str = "") -> dict:
 HISTORY_DIR = OUTPUT / "history"
 
 
-def archive_run(files: list[dict]) -> str:
+def archive_run(files: list[dict], task: str = "") -> str:
     """把本次成品复制进 output/history/<run_id>/。
 
     这样历史记录点开的是当时那份文件，不会被后续运行覆盖。
+    同时记下这次的任务原文，供"接着上一版改"使用。
     """
     run_id = time.strftime("%Y%m%d-%H%M%S")
     if not files:
@@ -95,9 +96,83 @@ def archive_run(files: list[dict]) -> str:
             src = OUTPUT / name
             if src.is_file():
                 shutil.copy2(src, target / name)
+        if task:
+            (target / "task.txt").write_text(task, encoding="utf-8")
     except Exception:
         pass
     return run_id
+
+
+def plan_summary(run_id: str) -> tuple[str, list[dict]]:
+    """把上一版方案压成一段短摘要（约 200 字），用于"接着改"。
+
+    返回 (上次任务, 摘要消息列表)；找不到存档时返回 ("", [])。
+    """
+    safe = "".join(ch for ch in run_id if ch.isdigit() or ch == "-")
+    if not safe:
+        return "", []
+    base = HISTORY_DIR / safe
+    if not base.is_dir():
+        return "", []
+
+    last_task = ""
+    task_file = base / "task.txt"
+    if task_file.is_file():
+        last_task = task_file.read_text(encoding="utf-8").strip()
+
+    stats = load_stats(safe)
+    it = stats.get("itinerary") or {}
+    bd = stats.get("budget") or {}
+    if not it and not bd:
+        return last_task, []
+
+    lines = ["【上一版方案】"]
+    if it:
+        head = f"{it.get('city', '')}｜{it.get('days', '')} 天"
+        if bd.get("people"):
+            head += f"｜{bd['people']} 人"
+        lines.append(head)
+        for day in it.get("day_list") or []:
+            spots = "、".join(
+                f"{s.get('name', '')}({s.get('minutes', 0)}分)" for s in day.get("spots") or []
+            )
+            areas = "、".join(day.get("areas") or [])
+            lines.append(f"D{day.get('index')} {areas}：{spots}")
+    if bd.get("items"):
+        parts = "｜".join(f"{x['name']} {x['amount']}" for x in bd["items"])
+        lines.append(f"预算构成：{parts}；合计 {bd.get('total', 0)} 元")
+    lines.append("（这是上一版的结果，用户接下来会提出修改要求，请在此基础上调整。）")
+
+    return last_task, [
+        {"role": "user", "content": last_task or "上一次的规划任务"},
+        {"role": "assistant", "content": "\n".join(lines)},
+    ]
+
+
+PROFILE_FILE = ROOT / "data" / "profile.json"
+
+PROFILE_TAGS = ["不吃辣", "少吃肉", "节奏慢", "少走路", "预算优先", "带孩子", "爱拍照"]
+
+
+def load_profile() -> dict:
+    """用户长期偏好（跨会话、跨浏览器都在，存在 data/profile.json）。"""
+    try:
+        data = json.loads(PROFILE_FILE.read_text(encoding="utf-8"))
+        tags = [t for t in (data.get("tags") or []) if t in PROFILE_TAGS]
+        return {"tags": tags, "note": str(data.get("note") or "")}
+    except Exception:
+        return {"tags": [], "note": ""}
+
+
+def save_profile(payload: dict) -> dict:
+    tags = [t for t in (payload.get("tags") or []) if t in PROFILE_TAGS]
+    note = str(payload.get("note") or "").strip()[:100]
+    PROFILE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PROFILE_FILE.write_text(
+        json.dumps({"tags": tags, "note": note}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return {"tags": tags, "note": note}
 
 
 def fetch_models(base_url: str, api_key: str) -> list[str]:
@@ -822,7 +897,7 @@ btn.onclick = function () {
 """
 
 PAGE_V2 = """
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -924,6 +999,19 @@ PAGE_V2 = """
   .mustrow input:focus{outline:none;border-color:rgba(59,130,246,.6)}
   .chip.must{background:rgba(59,130,246,.18);border-color:rgba(59,130,246,.5);color:#dbeafe}
   .chip.must .x{margin-left:7px;color:#9db8e0;font-weight:700}
+  .prefrow{margin-top:12px}
+  .preflabel{font-size:11.5px;color:var(--dim)}
+  .chip.pref{opacity:.55}
+  .chip.pref.on{opacity:1;background:rgba(59,130,246,.2);border-color:rgba(59,130,246,.55);color:#dbeafe}
+  .refine{display:flex;gap:10px;margin-top:18px}
+  .refine input{
+    flex:1;padding:10px 14px;border-radius:10px;border:1px solid var(--stroke);
+    background:rgba(9,16,28,.55);color:var(--text);font:inherit;font-size:13px;
+  }
+  .refine input::placeholder{color:#6d8099}
+  .refine input:focus{outline:none;border-color:rgba(59,130,246,.6)}
+  .refine .primary{margin-left:0;padding:10px 18px;font-size:13.5px}
+  .refine-hint{font-size:12px;color:#f0a868;margin-top:6px;min-height:14px}
   .chip{
     font-size:12.5px;padding:7px 13px;border-radius:999px;cursor:pointer;user-select:none;
     background:rgba(255,255,255,.06);border:1px solid var(--stroke);color:#c6d5e8;
@@ -1144,6 +1232,10 @@ PAGE_V2 = """
         <input id="mustInput" placeholder="想去的地方 / 想吃的店（可选），按回车添加，例如：楼外楼">
       </div>
       <div class="chips" id="mustChips"></div>
+      <div class="prefrow">
+        <span class="preflabel">偏好（点一下记住，下次自动生效）</span>
+        <div class="chips" id="prefChips"></div>
+      </div>
       <div class="controls">
         <label class="switch">
           <input type="checkbox" id="mock" checked>
@@ -1173,6 +1265,11 @@ PAGE_V2 = """
         <span style="font-size:12.5px;color:var(--muted)" id="resMeta"></span>
       </div>
       <div class="cards" id="resCards"></div>
+      <div class="refine">
+        <input id="refineInput" placeholder="想改哪里？例如：第二天太满了，去掉一个景点，预算压到 2500">
+        <button class="primary" id="refineBtn">按这个改一版</button>
+      </div>
+      <div class="refine-hint" id="refineHint"></div>
     </section>
 
     <!-- 执行过程（折叠） -->
@@ -1566,10 +1663,41 @@ $('mustInput').addEventListener('keydown', function (e) {
   this.value = '';
 });
 
+/* ---------- 偏好记忆 ---------- */
+const PROFILE_TAGS = ['不吃辣', '少吃肉', '节奏慢', '少走路', '预算优先', '带孩子', '爱拍照'];
+let prefs = [];
+
+function renderPrefs() {
+  const box = $('prefChips');
+  box.innerHTML = '';
+  PROFILE_TAGS.forEach(function (tag) {
+    const chip = document.createElement('span');
+    const on = prefs.indexOf(tag) >= 0;
+    chip.className = 'chip pref' + (on ? ' on' : '');
+    chip.textContent = tag;
+    chip.title = on ? '点击取消' : '点击记住这个偏好';
+    chip.onclick = function () {
+      if (prefs.indexOf(tag) >= 0) { prefs = prefs.filter(function (x) { return x !== tag; }); }
+      else { prefs.push(tag); }
+      renderPrefs();
+      fetch('/profile', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tags: prefs })
+      }).catch(function () {});
+    };
+    box.appendChild(chip);
+  });
+}
+
+fetch('/profile').then(function (r) { return r.json(); }).then(function (d) {
+  prefs = d.tags || [];
+  renderPrefs();
+}).catch(function () { renderPrefs(); });
+
 /* ---------- 开始规划 ---------- */
 function stopTimer() { if (ticker) { clearInterval(ticker); ticker = null; } }
 
-$('run').onclick = function () {
+function startRun(explicitTask, refId) {
   if (es) { es.close(); es = null; }
   stopTimer();
   $('log').innerHTML = '';
@@ -1583,8 +1711,8 @@ $('run').onclick = function () {
   $('barFill').style.width = '0%';
   stepCount = 0; planSteps = [];
 
-  const task = $('task').value.trim() || EXAMPLES[0];
-  $('runTask').textContent = task;
+  const task = explicitTask || $('task').value.trim() || EXAMPLES[0];
+  $('runTask').textContent = (refId ? '［在上一版基础上修改］' : '') + task;
   setState('running');
   $('processCard').open = true;
   startedAt = Date.now();
@@ -1595,6 +1723,7 @@ $('run').onclick = function () {
   const mode = $('mock').checked ? 'mock' : 'llm';
   let url = '/run?task=' + encodeURIComponent(task) + '&mode=' + mode;
   if (mustList.length) { url += '&must=' + encodeURIComponent(mustList.join(',')); }
+  if (refId) { url += '&ref=' + encodeURIComponent(refId); }
   es = new EventSource(url);
 
   es.onmessage = function (e) {
@@ -1659,6 +1788,20 @@ $('run').onclick = function () {
     $('run').textContent = '重新规划';
     es.close(); es = null;
   };
+}
+
+$('run').onclick = function () { startRun(null, ''); };
+
+$('refineBtn').onclick = function () {
+  const text = $('refineInput').value.trim();
+  const baseId = viewRunId || lastRunId;
+  if (!text) { $('refineInput').focus(); return; }
+  if (!baseId) {
+    $('refineHint').textContent = '还没有可修改的上一版，请先完成一次规划。';
+    return;
+  }
+  $('refineHint').textContent = '';
+  startRun(text, baseId);
 };
 
 $('newBtn').onclick = function () {
@@ -1833,6 +1976,9 @@ setState('input');
 
 
 
+
+
+
 def list_outputs(since: float | None = None) -> list[dict]:
     """列出 output/ 里"能给用户看"的成品。
 
@@ -1896,6 +2042,10 @@ class Handler(BaseHTTPRequestHandler):
             body = json.dumps(load_stats(run_id), ensure_ascii=False).encode("utf-8")
             return self._send(200, body, "application/json; charset=utf-8")
 
+        if path == "/profile":
+            body = json.dumps(load_profile(), ensure_ascii=False).encode("utf-8")
+            return self._send(200, body, "application/json; charset=utf-8")
+
         if path.startswith("/output/"):
             name = unquote(path[len("/output/"):])
             target = (OUTPUT / name).resolve()
@@ -1912,7 +2062,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         """接收界面上的「选择大模型」。"""
         parsed = urlparse(self.path)
-        if parsed.path not in ("/config", "/models"):
+        if parsed.path not in ("/config", "/models", "/profile"):
             return self._send(404, b"not found")
 
         try:
@@ -1922,6 +2072,15 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             body = json.dumps({"ok": False, "error": f"请求格式错误：{exc}"}, ensure_ascii=False)
             return self._send(400, body.encode("utf-8"), "application/json; charset=utf-8")
+
+        if parsed.path == "/profile":
+            try:
+                saved = save_profile(payload)
+                body = json.dumps({"ok": True, "profile": saved}, ensure_ascii=False)
+                return self._send(200, body.encode("utf-8"), "application/json; charset=utf-8")
+            except Exception as exc:
+                body = json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+                return self._send(400, body.encode("utf-8"), "application/json; charset=utf-8")
 
         if parsed.path == "/models":
             import os
@@ -1950,6 +2109,17 @@ class Handler(BaseHTTPRequestHandler):
             # 把"用户点名要去的地点"拼进任务描述，模型据此调用 plan_itinerary(must_visit=...)
             task = f"{task}（用户点名必去：{must}）"
         mode = (query.get("mode") or ["mock"])[0]
+
+        # 会话记忆：带 ref 表示"在上一版基础上改"
+        ref = (query.get("ref") or [""])[0].strip()
+        last_task, history_msgs = plan_summary(ref) if ref else ("", [])
+        if ref and history_msgs:
+            # 把存档 id 透给模型，它才能调用 revise_plan 在上一版上改
+            task = f"{task}\n（上一版存档 id：{ref}；如需增删景点请调用 revise_plan）"
+
+        # 偏好记忆：长期生效，拼进 system prompt
+        preferences = load_profile().get("tags") or []
+
         started = __import__("time").time()
 
         self.send_response(200)
@@ -1976,14 +2146,16 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 from llm.client import LLMClient
                 llm = LLMClient()
-            run_agent(task, llm, emit=emit)
+            run_agent(task, llm, emit=emit, history=history_msgs, preferences=preferences)
         except Exception as exc:  # 任何异常都反馈给前端，页面不会卡住
             emit("error", {"message": f"{type(exc).__name__}: {exc}"})
         finally:
             files = list_outputs(started)
-            run_id = archive_run(files)
-            emit("files", {"files": files, "run_id": run_id})
-            emit("done", {"files": files, "run_id": run_id})
+            run_id = archive_run(files, task)
+            emit("files", {"files": files, "run_id": run_id,
+                           "base_task": last_task, "refined": bool(history_msgs)})
+            emit("done", {"files": files, "run_id": run_id,
+                          "base_task": last_task, "refined": bool(history_msgs)})
 
 
 def _inject_favicon(page: str) -> str:
