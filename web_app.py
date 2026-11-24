@@ -2236,6 +2236,16 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path not in ("/config", "/models", "/profile", "/history/delete", "/history/clear"):
             return self._send(404, b"not found")
 
+        # 演示模式：给别人用公网链接时，禁止改模型配置、删存档，避免被误改/恶意改
+        import os
+        if os.environ.get("MINIWORKBUDDY_DEMO") == "1" and parsed.path in (
+            "/config", "/models", "/history/clear", "/history/delete"
+        ):
+            body = json.dumps(
+                {"ok": False, "error": "演示模式：该操作已禁用"}, ensure_ascii=False
+            )
+            return self._send(403, body.encode("utf-8"), "application/json; charset=utf-8")
+
         try:
             length = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(length).decode("utf-8") if length else "{}"
