@@ -1874,11 +1874,11 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
 
-        if path in ("/", "/index.html"):
-            return self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
-
-        if path in ("/v2", "/v2/"):
+        if path in ("/", "/index.html", "/v2", "/v2/"):
             return self._send(200, PAGE_V2.encode("utf-8"), "text/html; charset=utf-8")
+
+        if path in ("/v1", "/v1/"):
+            return self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
 
         if path == "/info":
             body = json.dumps({
