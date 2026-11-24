@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import shutil
 import threading
 import time
 import webbrowser
@@ -50,14 +51,19 @@ def config_status() -> dict:
     }
 
 
-def load_stats() -> dict:
-    """读取工具写出的结构化结果（output/itinerary.json、output/budget.json）。
+def load_stats(run_id: str = "") -> dict:
+    """读取结构化结果（output/itinerary.json、output/budget.json）。
 
-    界面右侧统计栏靠它渲染；文件不存在时返回空字典，前端自动隐藏。
+    带 run_id 时从 output/history/<run_id>/ 读——历史记录点开也能看到当时的统计。
     """
+    base = OUTPUT
+    if run_id:
+        safe = "".join(ch for ch in run_id if ch.isdigit() or ch == "-")
+        if safe:
+            base = OUTPUT / "history" / safe
     out: dict = {}
     for key, name in (("itinerary", "itinerary.json"), ("budget", "budget.json")):
-        path = OUTPUT / name
+        path = base / name
         if not path.is_file():
             continue
         try:
@@ -65,6 +71,33 @@ def load_stats() -> dict:
         except Exception:
             continue
     return out
+
+
+HISTORY_DIR = OUTPUT / "history"
+
+
+def archive_run(files: list[dict]) -> str:
+    """把本次成品复制进 output/history/<run_id>/。
+
+    这样历史记录点开的是当时那份文件，不会被后续运行覆盖。
+    """
+    run_id = time.strftime("%Y%m%d-%H%M%S")
+    if not files:
+        return run_id
+    try:
+        target = HISTORY_DIR / run_id
+        target.mkdir(parents=True, exist_ok=True)
+        for item in files:
+            src = OUTPUT / item["name"]
+            if src.is_file():
+                shutil.copy2(src, target / item["name"])
+        for name in ("itinerary.json", "budget.json"):
+            src = OUTPUT / name
+            if src.is_file():
+                shutil.copy2(src, target / name)
+    except Exception:
+        pass
+    return run_id
 
 
 def fetch_models(base_url: str, api_key: str) -> list[str]:
@@ -789,7 +822,7 @@ btn.onclick = function () {
 """
 
 PAGE_V2 = """
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -1204,6 +1237,8 @@ let startedAt = 0;
 let ticker = null;
 let es = null;
 let lastFiles = [];
+let lastRunId = '';
+let viewRunId = '';
 
 /* ---------- 状态切换 ---------- */
 function setState(next) {
@@ -1252,8 +1287,21 @@ function renderHistory() {
     const tm = document.createElement('span'); tm.className = 'tm'; tm.textContent = relTime(h.ts);
     item.appendChild(ic); item.appendChild(txt); item.appendChild(tm);
     item.onclick = function () {
-      $('task').value = h.task;
-      setState('input');
+      if (h.files && h.files.length) {
+        // 有存档：直接展示当时的结果，不重新规划
+        viewRunId = h.id || '';
+        $('resTitle').textContent = h.task;
+        $('resTag').textContent = '历史记录';
+        $('resMeta').textContent = relTime(h.ts);
+        renderResult(h.files, viewRunId);
+        setState('result');
+        fetch('/stats' + (viewRunId ? ('?run=' + encodeURIComponent(viewRunId)) : ''))
+          .then(function (r) { return r.json(); }).then(renderStats).catch(function () {});
+      } else {
+        // 旧记录没有存档，只能回填输入框
+        $('task').value = h.task;
+        setState('input');
+      }
       renderHistory();
     };
     box.appendChild(item);
@@ -1321,7 +1369,12 @@ function updateChain(done, totalHint) {
 }
 
 /* ---------- 结果卡片 ---------- */
-function renderResult(files) {
+function fileUrl(name, runId) {
+  const segs = runId ? ['history', runId, name] : [name];
+  return '/output/' + segs.map(encodeURIComponent).join('/');
+}
+
+function renderResult(files, runId) {
   lastFiles = files || [];
   const box = $('resCards');
   box.innerHTML = '';
@@ -1357,17 +1410,17 @@ function renderResult(files) {
     card.appendChild(top); card.appendChild(meta);
     if (isImage) {
       const img = document.createElement('img');
-      img.src = '/output/' + encodeURIComponent(f.name);
+      img.src = fileUrl(f.name, runId);
       img.alt = f.name;
       card.appendChild(img);
     }
     const acts = document.createElement('div'); acts.className = 'acts';
     const open = document.createElement('a');
-    open.className = 'ghost'; open.href = '/output/' + encodeURIComponent(f.name);
+    open.className = 'ghost'; open.href = fileUrl(f.name, runId);
     open.target = '_blank'; open.textContent = isImage ? '查看大图' : '查看文档';
     open.style.textDecoration = 'none';
     const dl = document.createElement('a');
-    dl.className = 'ghost'; dl.href = '/output/' + encodeURIComponent(f.name);
+    dl.className = 'ghost'; dl.href = fileUrl(f.name, runId);
     dl.download = f.name; dl.textContent = '下载';
     dl.style.textDecoration = 'none';
     acts.appendChild(open); acts.appendChild(dl);
@@ -1486,7 +1539,10 @@ $('run').onclick = function () {
       $('resTag').textContent = stepCount + ' 项校验通过';
       $('resMeta').textContent = '用时 ' + ((Date.now() - startedAt) / 1000).toFixed(1) + ' 秒';
     } else if (ev.kind === 'files') {
-      renderResult(d.files);
+      lastFiles = d.files || [];
+      lastRunId = d.run_id || '';
+      viewRunId = lastRunId;
+      renderResult(lastFiles, lastRunId);
     } else if (ev.kind === 'error') {
       $('resTitle').textContent = '执行出错';
       $('resTag').textContent = '失败';
@@ -1497,12 +1553,15 @@ $('run').onclick = function () {
       $('processCard').open = false;
       $('run').disabled = false;
       $('run').textContent = '重新规划';
+      const entry = { task: task, ts: Date.now(), steps: stepCount, id: lastRunId, files: lastFiles };
       const last = history[0];
       const dup = last && last.task === task && (Date.now() - last.ts) < 300000;
       if (!dup) {
-        history.unshift({ task: task, ts: Date.now(), steps: stepCount });
+        history.unshift(entry);
       } else {
         last.ts = Date.now();
+        last.id = lastRunId;
+        last.files = lastFiles;
       }
       saveHistory();
       renderHistory();
@@ -1681,6 +1740,9 @@ setState('input');
 
 
 
+
+
+
 def list_outputs(since: float | None = None) -> list[dict]:
     """列出 output/ 里"能给用户看"的成品。
 
@@ -1740,7 +1802,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, body, "application/json; charset=utf-8")
 
         if path == "/stats":
-            body = json.dumps(load_stats(), ensure_ascii=False).encode("utf-8")
+            run_id = (parse_qs(parsed.query).get("run") or [""])[0]
+            body = json.dumps(load_stats(run_id), ensure_ascii=False).encode("utf-8")
             return self._send(200, body, "application/json; charset=utf-8")
 
         if path.startswith("/output/"):
@@ -1823,8 +1886,10 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:  # 任何异常都反馈给前端，页面不会卡住
             emit("error", {"message": f"{type(exc).__name__}: {exc}"})
         finally:
-            emit("files", {"files": list_outputs(started)})
-            emit("done", {})
+            files = list_outputs(started)
+            run_id = archive_run(files)
+            emit("files", {"files": files, "run_id": run_id})
+            emit("done", {"files": files, "run_id": run_id})
 
 
 def _inject_favicon(page: str) -> str:
