@@ -989,6 +989,13 @@ PAGE_V2 = """
   }
   .hist-item:hover .del{opacity:1}
   .hist-item .del:hover{background:rgba(239,68,68,.2);color:#fca5a5}
+  .hist-clear{
+    margin-top:10px;padding:8px 10px;text-align:center;font-size:12px;color:#7a8ba3;
+    border:1px dashed rgba(255,255,255,.12);border-radius:9px;cursor:pointer;
+  }
+  .hist-clear:hover{color:#fca5a5;border-color:rgba(239,68,68,.4)}
+  .chk{display:flex;align-items:center;gap:8px;font-size:13px;color:#c3d3e8;margin:6px 0 10px}
+  .chk input{width:16px;height:16px;accent-color:#3b82f6}
   .hist-item.active{background:rgba(59,130,246,.16);border-color:rgba(59,130,246,.45)}
   .hist-empty{color:var(--dim);font-size:12px;padding:8px 6px;line-height:1.7}
 
@@ -1361,6 +1368,19 @@ PAGE_V2 = """
   </div>
 </div>
 
+<!-- 删除确认弹窗 -->
+<div class="mask" id="askMask">
+  <div class="dialog" style="max-width:392px">
+    <div class="dlg-title" id="askTitle">删除这条记录？</div>
+    <div class="dlg-hint" id="askHint">对应的成品存档也会一起删掉。</div>
+    <label class="chk"><input type="checkbox" id="askNoMore"> 以后不再询问</label>
+    <div class="dlg-actions">
+      <button class="ghost" id="askCancel">取消</button>
+      <button class="primary" id="askOk" style="margin-left:0">确定</button>
+    </div>
+  </div>
+</div>
+
 <script>
 const $ = function (id) { return document.getElementById(id); };
 const EXAMPLES = [
@@ -1391,6 +1411,27 @@ function setState(next) {
   else if (next === 'result') { pill.classList.add('done'); $('statusText').textContent = '规划完成'; }
   else { $('statusText').textContent = '等待开始'; }
 }
+
+/* ---------- 删除确认（带"以后不再询问"） ---------- */
+let askResolve = null;
+
+function askConfirm(title, hint, onOk) {
+  if (localStorage.getItem('skipDeleteConfirm') === '1') { onOk(); return; }
+  $('askTitle').textContent = title;
+  $('askHint').textContent = hint;
+  $('askNoMore').checked = false;
+  $('askMask').style.display = 'flex';
+  askResolve = function (ok) {
+    $('askMask').style.display = 'none';
+    if (!ok) return;
+    if ($('askNoMore').checked) localStorage.setItem('skipDeleteConfirm', '1');
+    onOk();
+  };
+}
+
+$('askOk').onclick = function () { if (askResolve) askResolve(true); };
+$('askCancel').onclick = function () { if (askResolve) askResolve(false); };
+$('askMask').onclick = function (e) { if (e.target === $('askMask') && askResolve) askResolve(false); };
 
 /* ---------- 历史记录 ---------- */
 function loadHistory() {
@@ -1430,16 +1471,17 @@ function renderHistory() {
     del.title = '删除这条记录';
     del.onclick = function (e) {
       e.stopPropagation();
-      if (!confirm('删除这条规划记录？（对应的成品存档也会删掉）')) return;
-      history.splice(i, 1);
-      saveHistory();
-      renderHistory();
-      if (h.id) {
-        fetch('/history/delete', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ run_id: h.id })
-        }).catch(function () {});
-      }
+      askConfirm('删除这条记录？', '对应的成品存档也会一起删掉，无法恢复。', function () {
+        history.splice(i, 1);
+        saveHistory();
+        renderHistory();
+        if (h.id) {
+          fetch('/history/delete', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ run_id: h.id })
+          }).catch(function () {});
+        }
+      });
     };
     item.appendChild(ic); item.appendChild(txt); item.appendChild(tm); item.appendChild(del);
     item.onclick = function () {
@@ -1462,6 +1504,22 @@ function renderHistory() {
     };
     box.appendChild(item);
   });
+
+  const clear = document.createElement('div');
+  clear.className = 'hist-clear';
+  clear.textContent = '清空全部记录';
+  clear.onclick = function () {
+    askConfirm('清空全部记录？', '所有记录和对应的成品存档都会删除，无法恢复。', function () {
+      history = [];
+      saveHistory();
+      renderHistory();
+      setState('input');
+      fetch('/history/clear', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+      }).catch(function () {});
+    });
+  };
+  box.appendChild(clear);
 }
 
 /* ---------- 示例任务 ---------- */
@@ -2089,6 +2147,9 @@ setState('input');
 
 
 
+
+
+
 def list_outputs(since: float | None = None) -> list[dict]:
     """列出 output/ 里"能给用户看"的成品。
 
@@ -2172,7 +2233,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         """接收界面上的「选择大模型」。"""
         parsed = urlparse(self.path)
-        if parsed.path not in ("/config", "/models", "/profile", "/history/delete"):
+        if parsed.path not in ("/config", "/models", "/profile", "/history/delete", "/history/clear"):
             return self._send(404, b"not found")
 
         try:
@@ -2182,6 +2243,16 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             body = json.dumps({"ok": False, "error": f"请求格式错误：{exc}"}, ensure_ascii=False)
             return self._send(400, body.encode("utf-8"), "application/json; charset=utf-8")
+
+        if parsed.path == "/history/clear":
+            removed = 0
+            if HISTORY_DIR.is_dir():
+                for child in HISTORY_DIR.iterdir():
+                    if child.is_dir():
+                        shutil.rmtree(child, ignore_errors=True)
+                        removed += 1
+            body = json.dumps({"ok": True, "removed": removed}, ensure_ascii=False)
+            return self._send(200, body.encode("utf-8"), "application/json; charset=utf-8")
 
         if parsed.path == "/history/delete":
             run_id = str(payload.get("run_id") or "")
