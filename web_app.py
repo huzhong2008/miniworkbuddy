@@ -983,6 +983,12 @@ PAGE_V2 = """
   .hist-item .ic:after{content:"";position:absolute;left:3px;right:3px;top:4px;height:1.5px;background:#6b7f9c;box-shadow:0 4px 0 #6b7f9c}
   .hist-item .txt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
   .hist-item .tm{font-size:11px;color:var(--dim);flex:0 0 auto}
+  .hist-item .del{
+    flex:0 0 auto;width:18px;height:18px;line-height:16px;text-align:center;
+    border-radius:6px;color:#7a8ba3;font-size:15px;opacity:0;transition:.15s;
+  }
+  .hist-item:hover .del{opacity:1}
+  .hist-item .del:hover{background:rgba(239,68,68,.2);color:#fca5a5}
   .hist-item.active{background:rgba(59,130,246,.16);border-color:rgba(59,130,246,.45)}
   .hist-empty{color:var(--dim);font-size:12px;padding:8px 6px;line-height:1.7}
 
@@ -1420,7 +1426,22 @@ function renderHistory() {
     const ic = document.createElement('span'); ic.className = 'ic';
     const txt = document.createElement('span'); txt.className = 'txt'; txt.textContent = h.task;
     const tm = document.createElement('span'); tm.className = 'tm'; tm.textContent = relTime(h.ts);
-    item.appendChild(ic); item.appendChild(txt); item.appendChild(tm);
+    const del = document.createElement('span'); del.className = 'del'; del.textContent = '×';
+    del.title = '删除这条记录';
+    del.onclick = function (e) {
+      e.stopPropagation();
+      if (!confirm('删除这条规划记录？（对应的成品存档也会删掉）')) return;
+      history.splice(i, 1);
+      saveHistory();
+      renderHistory();
+      if (h.id) {
+        fetch('/history/delete', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ run_id: h.id })
+        }).catch(function () {});
+      }
+    };
+    item.appendChild(ic); item.appendChild(txt); item.appendChild(tm); item.appendChild(del);
     item.onclick = function () {
       if (h.files && h.files.length) {
         // 有存档：直接展示当时的结果，不重新规划
@@ -2065,6 +2086,9 @@ setState('input');
 
 
 
+
+
+
 def list_outputs(since: float | None = None) -> list[dict]:
     """列出 output/ 里"能给用户看"的成品。
 
@@ -2148,7 +2172,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         """接收界面上的「选择大模型」。"""
         parsed = urlparse(self.path)
-        if parsed.path not in ("/config", "/models", "/profile"):
+        if parsed.path not in ("/config", "/models", "/profile", "/history/delete"):
             return self._send(404, b"not found")
 
         try:
@@ -2158,6 +2182,18 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             body = json.dumps({"ok": False, "error": f"请求格式错误：{exc}"}, ensure_ascii=False)
             return self._send(400, body.encode("utf-8"), "application/json; charset=utf-8")
+
+        if parsed.path == "/history/delete":
+            run_id = str(payload.get("run_id") or "")
+            safe = "".join(ch for ch in run_id if ch.isdigit() or ch == "-")
+            if not safe:
+                body = json.dumps({"ok": False, "error": "run_id 不合法"}, ensure_ascii=False)
+                return self._send(400, body.encode("utf-8"), "application/json; charset=utf-8")
+            target = HISTORY_DIR / safe
+            if target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+            body = json.dumps({"ok": True, "deleted": safe}, ensure_ascii=False)
+            return self._send(200, body.encode("utf-8"), "application/json; charset=utf-8")
 
         if parsed.path == "/profile":
             try:
