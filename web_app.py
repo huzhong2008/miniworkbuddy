@@ -2169,6 +2169,7 @@ def _inject_favicon(page: str) -> str:
 
 
 PAGE = _inject_favicon(PAGE)
+PAGE_V2 = _inject_favicon(PAGE_V2)
 
 
 def lan_ip() -> str:
