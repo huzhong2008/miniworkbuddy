@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import math
 from collections import defaultdict
 from pathlib import Path
@@ -22,6 +23,17 @@ from .base import Tool
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 OUTPUT_DIR = ROOT / "output"
+
+
+def _dump_json(name: str, payload: dict) -> None:
+    """把结构化结果写进 output/，供界面侧栏读取（失败不影响主流程）。"""
+    try:
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        (OUTPUT_DIR / name).write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+        )
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------- 通用工具函数
@@ -503,6 +515,12 @@ class EstimateBudget(Tool):
             f"餐饮 {plan['meal']} 元/人/天；{intra_text}。"
         )
         lines.append("以上为估算值，实际以预订价格为准。")
+        _dump_json("budget.json", {
+            "days": days, "people": people, "level": level,
+            "items": [{"name": n, "basis": b, "amount": round(v)} for n, b, v in rows],
+            "total": round(total),
+            "per_person": round(total / people),
+        })
         return "\n".join(lines)
 
 
@@ -729,6 +747,30 @@ class PlanItinerary(Tool):
         except Exception as exc:  # 画图失败不影响行程本身
             lines.append("")
             lines.append(f"（时间轴图未能生成：{type(exc).__name__}: {exc}）")
+
+        # 结构化备份：供界面右侧统计栏使用
+        _dump_json("itinerary.json", {
+            "city": city,
+            "days": len(itinerary),
+            "day_list": [
+                {
+                    "index": i + 1,
+                    "areas": sorted({s.get("区域", "") for s in day if s.get("区域")}),
+                    "minutes": round(sum(_num(s.get("建议时长"), 90) for s in day)),
+                    "ticket": round(sum(_num(s.get("门票")) for s in day)),
+                    "spots": [
+                        {
+                            "name": s.get("名称", ""),
+                            "minutes": round(_num(s.get("建议时长"), 90)),
+                            "price": round(_num(s.get("门票"))),
+                            "area": s.get("区域", ""),
+                        }
+                        for s in day
+                    ],
+                }
+                for i, day in enumerate(itinerary)
+            ],
+        })
         return "\n".join(lines)
 
 

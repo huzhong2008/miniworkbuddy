@@ -50,6 +50,23 @@ def config_status() -> dict:
     }
 
 
+def load_stats() -> dict:
+    """读取工具写出的结构化结果（output/itinerary.json、output/budget.json）。
+
+    界面右侧统计栏靠它渲染；文件不存在时返回空字典，前端自动隐藏。
+    """
+    out: dict = {}
+    for key, name in (("itinerary", "itinerary.json"), ("budget", "budget.json")):
+        path = OUTPUT / name
+        if not path.is_file():
+            continue
+        try:
+            out[key] = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+    return out
+
+
 def fetch_models(base_url: str, api_key: str) -> list[str]:
     """向服务商拉取可用模型列表（OpenAI 兼容的 GET /models）。"""
     import urllib.request
@@ -77,13 +94,16 @@ def save_config(payload: dict) -> list[str]:
     updates: dict[str, str] = {}
     api_key = (payload.get("api_key") or "").strip()
     if api_key:
-        if not api_key.startswith("sk-") and "REPLACE" in api_key:
-            raise ValueError("这不是有效的 key，请粘贴完整的 sk- 开头的字符串")
-        updates["LLM_API_KEY"] = api_key
+        # 只保留可见 ASCII：从网页复制 key 时常把「复制」二字带进来，
+        # 非 ASCII 会让 HTTP 头编码失败，报一个看不懂的 UnicodeEncodeError。
+        cleaned = "".join(ch for ch in api_key if 32 < ord(ch) < 127).strip()
+        if not cleaned:
+            raise ValueError("Key 里没有可用字符，请粘贴 sk- 开头的完整字符串")
+        updates["LLM_API_KEY"] = cleaned
     for field, env_name in (("base_url", "LLM_BASE_URL"), ("model", "LLM_MODEL")):
         value = (payload.get(field) or "").strip()
         if value:
-            updates[env_name] = value
+            updates[env_name] = "".join(ch for ch in value if 32 < ord(ch) < 127).strip()
 
     if not updates:
         raise ValueError("没有需要保存的内容")
@@ -768,6 +788,883 @@ btn.onclick = function () {
 </html>
 """
 
+PAGE_V2 = """
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="{{FAVICON}}">
+<title>途策 TripCraft · 一句话生成行程方案</title>
+<style>
+  :root{
+    --bg-1:#0a1120; --bg-2:#132238; --bg-3:#0d1728;
+    --panel:rgba(255,255,255,.055);
+    --panel-2:rgba(255,255,255,.085);
+    --stroke:rgba(255,255,255,.12);
+    --stroke-2:rgba(255,255,255,.22);
+    --text:#e9effa; --muted:#9db0ca; --dim:#6f8099;
+    --accent:#3b82f6; --accent-2:#2563eb;
+    --ok:#22c55e; --warn:#f59e0b; --err:#ef4444;
+    --r:16px;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0;color:var(--text);font-family:"Microsoft YaHei","Segoe UI",system-ui,sans-serif;
+    background:
+      radial-gradient(1200px 700px at 20% -10%, #1b3a6b 0%, transparent 60%),
+      radial-gradient(900px 600px at 85% 0%, #2a1d4d 0%, transparent 55%),
+      linear-gradient(160deg, var(--bg-1), var(--bg-2) 55%, var(--bg-3));
+    background-attachment:fixed;min-height:100vh;
+  }
+  a{color:#7db3ff}
+  .topbar{
+    display:flex;align-items:center;gap:14px;padding:18px 26px;
+  }
+  .brand{display:flex;align-items:center;gap:10px}
+  .brand img{width:34px;height:34px;border-radius:9px;box-shadow:0 4px 14px rgba(59,130,246,.35)}
+  .brand h1{font-size:20px;margin:0;letter-spacing:.4px;font-weight:800}
+  .brand .en{color:#7aa2d8;font-weight:600;margin-left:2px}
+  .pill{
+    margin-left:auto;display:flex;align-items:center;gap:8px;
+    padding:8px 16px;border-radius:999px;font-size:13px;
+    background:rgba(255,255,255,.07);border:1px solid var(--stroke);
+    backdrop-filter:blur(8px);
+  }
+  .pill .dot{width:8px;height:8px;border-radius:50%;background:var(--warn)}
+  .pill.run .dot{background:var(--accent);animation:blink 1.1s infinite}
+  .pill.done .dot{background:var(--ok)}
+  @keyframes blink{0%,100%{opacity:.35}50%{opacity:1}}
+
+  .layout{
+    display:grid;grid-template-columns:246px minmax(0,1fr) 318px;gap:18px;
+    padding:0 26px 40px;align-items:start;
+  }
+  .panel{
+    background:var(--panel);border:1px solid var(--stroke);border-radius:var(--r);
+    backdrop-filter:blur(14px);box-shadow:0 10px 40px rgba(0,0,0,.28);
+  }
+
+  /* 左侧：我的攻略 */
+  .side{padding:16px 12px;min-height:520px}
+  .side h2{font-size:13px;color:var(--muted);margin:2px 6px 12px;letter-spacing:.5px}
+  .newbtn{
+    width:100%;display:flex;align-items:center;gap:8px;padding:10px 12px;margin-bottom:12px;
+    border-radius:10px;border:1px dashed var(--stroke-2);background:transparent;color:var(--text);
+    font:inherit;font-size:13px;cursor:pointer;
+  }
+  .newbtn:hover{border-color:var(--accent);color:#cfe3ff;background:rgba(59,130,246,.08)}
+  .hist{display:flex;flex-direction:column;gap:4px}
+  .hist-item{
+    display:flex;align-items:center;gap:9px;padding:9px 10px;border-radius:10px;
+    font-size:13px;color:#cbd8ea;cursor:pointer;border:1px solid transparent;
+  }
+  .hist-item:hover{background:rgba(255,255,255,.06);border-color:var(--stroke)}
+  .hist-item .ic{width:16px;height:16px;border-radius:4px;border:1.5px solid #6b7f9c;flex:0 0 auto;position:relative}
+  .hist-item .ic:after{content:"";position:absolute;left:3px;right:3px;top:4px;height:1.5px;background:#6b7f9c;box-shadow:0 4px 0 #6b7f9c}
+  .hist-item .txt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+  .hist-item .tm{font-size:11px;color:var(--dim);flex:0 0 auto}
+  .hist-item.active{background:rgba(59,130,246,.16);border-color:rgba(59,130,246,.45)}
+  .hist-empty{color:var(--dim);font-size:12px;padding:8px 6px;line-height:1.7}
+
+  /* 主区 */
+  .main{display:flex;flex-direction:column;gap:16px;min-width:0}
+  .card{padding:18px 20px}
+  .card-title{font-size:13px;color:var(--muted);margin-bottom:12px;display:flex;justify-content:space-between;align-items:center}
+
+  textarea{
+    width:100%;min-height:86px;resize:vertical;padding:14px 16px;border-radius:12px;
+    border:1px solid var(--stroke);background:rgba(9,16,28,.55);color:var(--text);
+    font:inherit;font-size:15px;line-height:1.7;
+  }
+  textarea::placeholder{color:#6d8099}
+  textarea:focus{outline:none;border-color:rgba(59,130,246,.7);box-shadow:0 0 0 3px rgba(59,130,246,.16)}
+
+  .chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+  .chip{
+    font-size:12.5px;padding:7px 13px;border-radius:999px;cursor:pointer;user-select:none;
+    background:rgba(255,255,255,.06);border:1px solid var(--stroke);color:#c6d5e8;
+  }
+  .chip:hover{border-color:rgba(59,130,246,.6);color:#dceaff;background:rgba(59,130,246,.12)}
+
+  .controls{display:flex;align-items:center;gap:16px;margin-top:16px}
+  .switch{display:flex;align-items:center;gap:9px;font-size:13px;color:#c6d5e8;cursor:pointer}
+  .track{
+    width:44px;height:24px;border-radius:999px;background:rgba(255,255,255,.16);
+    position:relative;transition:.2s;flex:0 0 auto;
+  }
+  .track:after{
+    content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;
+    background:#fff;transition:.2s;
+  }
+  .switch input{display:none}
+  .switch input:checked + .track{background:rgba(59,130,246,.9)}
+  .switch input:checked + .track:after{left:23px}
+
+  .primary{
+    margin-left:auto;padding:11px 30px;border:0;border-radius:11px;cursor:pointer;
+    font:inherit;font-size:15px;font-weight:700;color:#fff;
+    background:linear-gradient(135deg,var(--accent),var(--accent-2));
+    box-shadow:0 8px 22px rgba(37,99,235,.38);transition:.15s;
+  }
+  .primary:hover:not(:disabled){filter:brightness(1.08);transform:translateY(-1px)}
+  .primary:disabled{opacity:.55;cursor:not-allowed;box-shadow:none}
+  .ghost{
+    padding:9px 16px;border-radius:10px;border:1px solid var(--stroke-2);background:rgba(255,255,255,.05);
+    color:#d7e4f6;font:inherit;font-size:13px;cursor:pointer;
+  }
+  .ghost:hover{border-color:var(--accent);color:#e6f0ff}
+
+  /* 执行态 */
+  .runhead{display:flex;align-items:center;gap:12px}
+  .runhead .task{font-size:14px;color:#dbe7f7;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .bar{height:8px;border-radius:999px;background:rgba(255,255,255,.1);margin-top:14px;overflow:hidden}
+  .bar > i{display:block;height:100%;width:0;border-radius:999px;
+    background:linear-gradient(90deg,#3b82f6,#60a5fa);transition:width .35s ease}
+  .bar-txt{font-size:12px;color:var(--muted);margin-top:8px}
+
+  /* 步骤链 */
+  .chain{display:flex;align-items:flex-start;gap:0;overflow-x:auto;padding:6px 2px 2px}
+  .node{display:flex;align-items:center;flex:0 0 auto}
+  .node .dot{
+    width:22px;height:22px;border-radius:50%;display:flex;align-items:center;justify-content:center;
+    font-size:11px;font-weight:700;color:#9db0ca;border:1.5px solid rgba(255,255,255,.22);
+    background:rgba(10,18,32,.6);flex:0 0 auto;
+  }
+  .node .lbl{font-size:12.5px;color:#9db0ca;margin:0 10px;white-space:nowrap}
+  .node.done .dot{background:var(--ok);border-color:var(--ok);color:#06240f}
+  .node.done .lbl{color:#cfe8d8}
+  .node.active .dot{background:var(--accent);border-color:var(--accent);color:#fff;
+    box-shadow:0 0 0 4px rgba(59,130,246,.2)}
+  .node.active .lbl{color:#e6f0ff;font-weight:600}
+  .link{width:24px;height:1.5px;background:rgba(255,255,255,.16);margin:0 2px;align-self:center}
+
+  /* 结果态 */
+  .summary{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+  .summary .big{font-size:17px;font-weight:700}
+  .tag{font-size:12px;padding:5px 11px;border-radius:999px;background:rgba(34,197,94,.16);
+    border:1px solid rgba(34,197,94,.4);color:#9ff0bd}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;margin-top:16px}
+  .fcard{
+    border:1px solid var(--stroke);border-radius:13px;padding:14px;background:rgba(255,255,255,.045);
+    display:flex;flex-direction:column;gap:10px;
+  }
+  .fcard .top{display:flex;align-items:center;gap:9px}
+  .fcard .ficon{width:30px;height:30px;border-radius:8px;background:rgba(59,130,246,.18);
+    display:flex;align-items:center;justify-content:center;font-size:14px}
+  .fcard .fname{font-size:13px;font-weight:600;word-break:break-all}
+  .fcard .fmeta{font-size:11.5px;color:var(--dim)}
+  .fcard img{width:100%;border-radius:8px;border:1px solid var(--stroke);background:#fff}
+  .fcard .acts{display:flex;gap:8px;margin-top:auto}
+
+  /* 右侧统计 */
+  .stats{display:flex;flex-direction:column;gap:14px}
+  .stat{display:flex;justify-content:space-between;font-size:13px;padding:6px 0;
+    border-bottom:1px dashed rgba(255,255,255,.08)}
+  .stat:last-child{border-bottom:0}
+  .stat b{font-weight:700;color:#eaf2ff}
+
+  /* 执行过程（底部折叠） */
+  details.process{padding:0;overflow:hidden}
+  details.process summary{
+    list-style:none;cursor:pointer;padding:15px 20px;display:flex;align-items:center;gap:10px;
+    font-size:14px;font-weight:600;color:#cfe0f5;
+  }
+  details.process summary::-webkit-details-marker{display:none}
+  details.process summary .arrow{margin-left:auto;transition:.2s;color:var(--dim)}
+  details.process[open] summary .arrow{transform:rotate(90deg)}
+  .log{padding:0 16px 16px;display:flex;flex-direction:column;gap:8px;max-height:420px;overflow:auto}
+  .row{
+    display:grid;grid-template-columns:34px 62px minmax(0,1fr);gap:10px;align-items:start;
+    padding:10px 12px;border-radius:10px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.06);
+  }
+  .row .idx{font-size:11px;color:var(--dim);padding-top:2px}
+  .row .badge{font-size:10.5px;padding:3px 7px;border-radius:999px;text-align:center;
+    background:rgba(59,130,246,.18);color:#a9cdfb;border:1px solid rgba(59,130,246,.32)}
+  .row.fail .badge{background:rgba(239,68,68,.16);color:#fca5a5;border-color:rgba(239,68,68,.4)}
+  .row .body{min-width:0}
+  .row .name{font-size:12.5px;color:#dce8f8;font-weight:600;margin-bottom:3px;word-break:break-all}
+  .row .res{font-size:12px;color:#9db0ca;white-space:pre-wrap;word-break:break-word;
+    max-height:110px;overflow:auto;font-family:Consolas,"Courier New",monospace}
+
+  /* 设置弹窗 */
+  .mask{display:none;position:fixed;inset:0;background:rgba(4,9,18,.66);z-index:60;
+    align-items:center;justify-content:center;padding:20px;backdrop-filter:blur(4px)}
+  .dialog{background:#101a2c;border:1px solid var(--stroke-2);border-radius:16px;width:100%;
+    max-width:470px;padding:22px;box-shadow:0 24px 60px rgba(0,0,0,.5)}
+  .dlg-title{font-size:17px;font-weight:700;margin-bottom:6px}
+  .dlg-hint{font-size:12.5px;color:var(--muted);margin-bottom:16px;line-height:1.7}
+  .presets{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:16px}
+  .preset{text-align:left;padding:9px 11px;border:1.5px solid var(--stroke);border-radius:10px;
+    background:rgba(255,255,255,.04);cursor:pointer;font:inherit;color:var(--text);transition:.15s}
+  .preset:hover{border-color:rgba(59,130,246,.6);background:rgba(59,130,246,.1)}
+  .preset.active{border-color:var(--accent);background:rgba(59,130,246,.18)}
+  .preset .p-name{font-size:13px;font-weight:600}
+  .preset .p-desc{font-size:11px;color:var(--dim);margin-top:2px}
+  .fld{display:block;margin-bottom:12px}
+  .fld span{display:block;font-size:12px;color:var(--muted);margin-bottom:5px}
+  .fld input{width:100%;padding:9px 12px;border-radius:9px;border:1px solid var(--stroke);
+    background:rgba(8,14,25,.7);color:var(--text);font:inherit;font-size:13px}
+  .fld input:focus{outline:none;border-color:rgba(59,130,246,.7)}
+  .mini-link{margin-left:6px;font-size:11px;color:#8fb8f5;background:none;border:0;
+    cursor:pointer;padding:0;font-family:inherit;text-decoration:underline}
+  .model-list{display:none;width:100%;margin-top:6px;padding:8px 10px;border-radius:9px;
+    border:1px solid var(--stroke);background:rgba(8,14,25,.9);color:var(--text);font:inherit;font-size:13px}
+  .dlg-msg{font-size:12.5px;min-height:18px;margin:4px 0}
+  .dlg-msg.ok{color:#8ff0b4}
+  .dlg-msg.err{color:#fca5a5}
+  .dlg-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:8px}
+
+  .cfg-btn{
+    display:flex;align-items:center;gap:7px;padding:8px 14px;border-radius:10px;
+    border:1px solid var(--stroke);background:rgba(255,255,255,.05);color:#cfdcec;
+    font:inherit;font-size:13px;cursor:pointer;
+  }
+  .cfg-btn:hover{border-color:var(--accent);color:#e8f1ff}
+
+  /* 状态切换 */
+  body[data-state="input"] .only-run,
+  body[data-state="input"] .only-result{display:none}
+  body[data-state="running"] .only-input,
+  body[data-state="running"] .only-result{display:none}
+  body[data-state="result"] .only-run{display:none}
+  .only-result{display:none}
+  body[data-state="result"] .only-result{display:block}
+  body[data-state="input"] .stats,
+  body[data-state="running"] .stats{display:none}
+
+  /* 右侧统计栏 */
+  .stats{padding:18px 16px;display:flex;flex-direction:column;gap:14px}
+  .st-head{display:flex;gap:11px;align-items:center;padding-bottom:14px;
+    border-bottom:1px solid rgba(255,255,255,.08)}
+  .st-badge{width:40px;height:40px;border-radius:12px;flex:0 0 auto;
+    background:linear-gradient(135deg,#3b82f6,#6366f1);
+    display:flex;align-items:center;justify-content:center;font-size:16px;
+    box-shadow:0 6px 18px rgba(59,130,246,.35)}
+  .st-title{font-size:14px;font-weight:700}
+  .st-sub{font-size:11.5px;color:var(--muted);margin-top:3px}
+  .st-label{font-size:12px;color:var(--muted);margin-bottom:10px;
+    display:flex;justify-content:space-between}
+  .bar-row{margin-bottom:9px}
+  .bar-row .bl{display:flex;justify-content:space-between;font-size:11.5px;
+    color:#c3d3e8;margin-bottom:4px}
+  .bar-row .tr{height:7px;border-radius:999px;background:rgba(255,255,255,.09);overflow:hidden}
+  .bar-row .tr i{display:block;height:100%;border-radius:999px;
+    background:linear-gradient(90deg,#3b82f6,#60a5fa)}
+  .st-days{display:flex;align-items:flex-end;gap:8px;height:98px}
+  .st-day{flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;
+    height:100%;justify-content:flex-end}
+  .st-day .col{width:100%;border-radius:6px 6px 3px 3px;
+    background:linear-gradient(180deg,#60a5fa,#3b82f6);min-height:6px}
+  .st-day .val{font-size:10px;color:#9fb6d2}
+  .st-day .cap{font-size:10.5px;color:var(--dim)}
+  .st-actions{display:flex;gap:8px;margin-top:auto;flex-wrap:wrap;padding-top:6px}
+  .st-actions .ghost{flex:1;font-size:12.5px;padding:9px 8px;text-align:center;text-decoration:none}
+
+  @media (max-width:980px){
+    .layout{grid-template-columns:1fr;padding:0 14px 30px}
+    .side{min-height:0}
+    .brand h1{font-size:17px}
+    .primary{padding:11px 20px}
+  }
+</style>
+</head>
+<body data-state="input">
+
+<div class="topbar">
+  <div class="brand">
+    <img src="{{FAVICON}}" alt="logo">
+    <h1>途策 <span class="en">TripCraft</span></h1>
+  </div>
+  <button class="cfg-btn" id="cfgBtn">⚙ 选择大模型</button>
+  <div class="pill" id="statusPill"><span class="dot"></span><span id="statusText">等待开始</span></div>
+</div>
+
+<div class="layout">
+  <!-- 左侧历史 -->
+  <aside class="panel side">
+    <h2>我的攻略</h2>
+    <button class="newbtn" id="newBtn">＋ 新建规划</button>
+    <div class="hist" id="histList"></div>
+  </aside>
+
+  <!-- 主区 -->
+  <main class="main">
+
+    <!-- 输入态 -->
+    <section class="panel card only-input">
+      <div class="card-title"><span>描述你的行程</span><span id="toolBadge" style="font-size:11.5px;color:var(--dim)"></span></div>
+      <textarea id="task" placeholder="输入出发地、目的地、天数、人数、预算和偏好&#10;例如：上海出发，杭州3天，两个人，预算3000，喜欢自然和人文"></textarea>
+      <div class="chips" id="examples"></div>
+      <div class="controls">
+        <label class="switch">
+          <input type="checkbox" id="mock" checked>
+          <span class="track"></span>
+          <span>离线模拟模式</span>
+        </label>
+        <button class="primary" id="run">开始规划</button>
+      </div>
+    </section>
+
+    <!-- 执行态 -->
+    <section class="panel card only-run">
+      <div class="runhead">
+        <span class="task" id="runTask">—</span>
+        <span class="tag" id="runElapsed">0.0 秒</span>
+      </div>
+      <div class="bar"><i id="barFill"></i></div>
+      <div class="bar-txt" id="barText">正在理解需求…</div>
+      <div class="chain" id="chain"></div>
+    </section>
+
+    <!-- 结果态 -->
+    <section class="panel card only-result">
+      <div class="summary">
+        <span class="big" id="resTitle">规划完成</span>
+        <span class="tag" id="resTag">已完成</span>
+        <span style="font-size:12.5px;color:var(--muted)" id="resMeta"></span>
+      </div>
+      <div class="cards" id="resCards"></div>
+    </section>
+
+    <!-- 执行过程（折叠） -->
+    <details class="panel process" id="processCard">
+      <summary>
+        <span style="width:20px;height:20px;border-radius:50%;background:rgba(59,130,246,.2);
+          display:flex;align-items:center;justify-content:center;font-size:11px;color:#8fb8f5">✓</span>
+        查看完整规划过程
+        <span class="arrow">›</span>
+      </summary>
+      <div class="log" id="log"></div>
+    </details>
+
+  </main>
+
+  <!-- 右侧统计栏 -->
+  <aside class="panel stats only-result" id="statsPanel">
+    <div class="st-head">
+      <div class="st-badge">◆</div>
+      <div>
+        <div class="st-title" id="stTitle">本次方案</div>
+        <div class="st-sub" id="stSub">—</div>
+      </div>
+    </div>
+    <div>
+      <div class="st-label"><span>预算分布</span><span id="stTotal"></span></div>
+      <div id="stBudget"></div>
+    </div>
+    <div>
+      <div class="st-label"><span>每日安排（分钟）</span></div>
+      <div class="st-days" id="stDays"></div>
+    </div>
+    <div class="st-actions">
+      <a class="ghost" id="stExport" href="#" target="_blank">导出文档</a>
+      <a class="ghost" id="stTimeline" href="#" target="_blank">查看时间轴</a>
+    </div>
+  </aside>
+</div>
+
+<!-- 设置弹窗 -->
+<div class="mask" id="cfgMask">
+  <div class="dialog">
+    <div class="dlg-title">选择大模型</div>
+    <div class="dlg-hint" id="cfgHint">正在读取当前配置…</div>
+    <div class="presets" id="cfgPresets"></div>
+    <label class="fld"><span>API Key</span>
+      <input id="cfgKey" type="password" placeholder="sk-..." autocomplete="off"></label>
+    <label class="fld"><span>接口地址</span>
+      <input id="cfgBase" placeholder="https://api.deepseek.com"></label>
+    <label class="fld"><span>模型名
+      <button type="button" class="mini-link" id="cfgFetchModels">获取可用列表</button></span>
+      <input id="cfgModel" placeholder="deepseek-flash">
+      <select id="cfgModelList" class="model-list"></select></label>
+    <div class="dlg-msg" id="cfgMsg"></div>
+    <div class="dlg-actions">
+      <button class="ghost" id="cfgCancel">取消</button>
+      <button class="primary" id="cfgSave" style="margin-left:0">保存</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = function (id) { return document.getElementById(id); };
+const EXAMPLES = [
+  '上海出发，杭州3天，两个人，预算3000，喜欢自然和人文',
+  '从北京去西安，4天，2个人，想看历史古迹，预算4000',
+  '成都3天，两个人，爱吃也爱看熊猫，节奏别太赶',
+  '广州出发去杭州，2天，一个人，预算1500，想安静一点'
+];
+
+let state = 'input';
+let history = [];
+let stepCount = 0;
+let planSteps = [];
+let startedAt = 0;
+let ticker = null;
+let es = null;
+let lastFiles = [];
+
+/* ---------- 状态切换 ---------- */
+function setState(next) {
+  state = next;
+  document.body.setAttribute('data-state', next);
+  const pill = $('statusPill');
+  pill.className = 'pill';
+  if (next === 'running') { pill.classList.add('run'); $('statusText').textContent = '规划中'; }
+  else if (next === 'result') { pill.classList.add('done'); $('statusText').textContent = '规划完成'; }
+  else { $('statusText').textContent = '等待开始'; }
+}
+
+/* ---------- 历史记录 ---------- */
+function loadHistory() {
+  try {
+    const raw = localStorage.getItem('tripcraft_history');
+    history = raw ? JSON.parse(raw) : [];
+  } catch (e) { history = []; }
+  renderHistory();
+}
+function saveHistory() {
+  try { localStorage.setItem('tripcraft_history', JSON.stringify(history.slice(0, 30))); } catch (e) {}
+}
+function relTime(ts) {
+  const d = Math.floor((Date.now() - ts) / 1000);
+  if (d < 60) return '刚刚';
+  if (d < 3600) return Math.floor(d / 60) + ' 分钟前';
+  if (d < 86400) return Math.floor(d / 3600) + ' 小时前';
+  return Math.floor(d / 86400) + ' 天前';
+}
+function renderHistory() {
+  const box = $('histList');
+  box.innerHTML = '';
+  if (!history.length) {
+    const p = document.createElement('div');
+    p.className = 'hist-empty';
+    p.textContent = '还没有记录。完成一次规划后会自动保存在这里。';
+    box.appendChild(p);
+    return;
+  }
+  history.forEach(function (h, i) {
+    const item = document.createElement('div');
+    item.className = 'hist-item';
+    const ic = document.createElement('span'); ic.className = 'ic';
+    const txt = document.createElement('span'); txt.className = 'txt'; txt.textContent = h.task;
+    const tm = document.createElement('span'); tm.className = 'tm'; tm.textContent = relTime(h.ts);
+    item.appendChild(ic); item.appendChild(txt); item.appendChild(tm);
+    item.onclick = function () {
+      $('task').value = h.task;
+      setState('input');
+      renderHistory();
+    };
+    box.appendChild(item);
+  });
+}
+
+/* ---------- 示例任务 ---------- */
+EXAMPLES.forEach(function (text, i) {
+  const chip = document.createElement('span');
+  chip.className = 'chip';
+  chip.textContent = text.length > 26 ? text.slice(0, 26) + '…' : text;
+  chip.title = text;
+  chip.onclick = function () { $('task').value = text; $('task').focus(); };
+  $('examples').appendChild(chip);
+});
+
+fetch('/info').then(function (r) { return r.json(); }).then(function (d) {
+  $('toolBadge').textContent = d.tools.length + ' 个工具就绪';
+}).catch(function () {});
+
+/* ---------- 执行过程日志 ---------- */
+function addRow(step, tool, text, ok) {
+  const row = document.createElement('div');
+  row.className = 'row' + (ok === false ? ' fail' : '');
+  const idx = document.createElement('div'); idx.className = 'idx'; idx.textContent = step;
+  const badge = document.createElement('div'); badge.className = 'badge'; badge.textContent = ok === false ? '失败' : '调用';
+  const body = document.createElement('div'); body.className = 'body';
+  const name = document.createElement('div'); name.className = 'name'; name.textContent = tool;
+  const res = document.createElement('div'); res.className = 'res'; res.textContent = text;
+  body.appendChild(name); body.appendChild(res);
+  row.appendChild(idx); row.appendChild(badge); row.appendChild(body);
+  $('log').appendChild(row);
+}
+
+/* ---------- 步骤链 ---------- */
+function renderChain(steps) {
+  planSteps = steps || [];
+  const box = $('chain');
+  box.innerHTML = '';
+  planSteps.forEach(function (text, i) {
+    if (i > 0) {
+      const link = document.createElement('span'); link.className = 'link';
+      box.appendChild(link);
+    }
+    const node = document.createElement('div');
+    node.className = 'node';
+    const dot = document.createElement('span'); dot.className = 'dot'; dot.textContent = String(i + 1);
+    const lbl = document.createElement('span'); lbl.className = 'lbl'; lbl.textContent = text;
+    node.appendChild(dot); node.appendChild(lbl);
+    box.appendChild(node);
+  });
+  updateChain(0);
+}
+function updateChain(done, totalHint) {
+  const nodes = $('chain').querySelectorAll('.node');
+  for (let i = 0; i < nodes.length; i++) {
+    nodes[i].classList.remove('done', 'active');
+    if (i < done) nodes[i].classList.add('done');
+    else if (i === done) nodes[i].classList.add('active');
+  }
+  const total = totalHint || planSteps.length || 1;
+  const pct = Math.min(100, Math.round(done / total * 100));
+  $('barFill').style.width = pct + '%';
+  $('barText').textContent = done >= total ? '全部步骤已完成' : '已完成 ' + done + ' / ' + total + ' 步';
+}
+
+/* ---------- 结果卡片 ---------- */
+function renderResult(files) {
+  lastFiles = files || [];
+  const box = $('resCards');
+  box.innerHTML = '';
+  if (!lastFiles.length) {
+    const p = document.createElement('div');
+    p.className = 'hist-empty';
+    p.textContent = '本次没有生成成品文件，请展开下方执行过程查看详情。';
+    box.appendChild(p);
+    return;
+  }
+  const imageExts = ['.png', '.jpg', '.jpeg', '.webp', '.gif'];
+  lastFiles.forEach(function (f) {
+    const card = document.createElement('div');
+    card.className = 'fcard';
+    const top = document.createElement('div'); top.className = 'top';
+    const lower = f.name.toLowerCase();
+    let isImage = false;
+    for (let i = 0; i < imageExts.length; i++) { if (lower.slice(-imageExts[i].length) === imageExts[i]) isImage = true; }
+    const icon = document.createElement('div'); icon.className = 'ficon';
+    icon.textContent = isImage ? '🖼' : '📄';
+    const nm = document.createElement('div');
+    nm.className = 'fname';
+    let label = '行程方案文档';
+    if (isImage) {
+      if (lower.indexOf('timeline') >= 0 || lower.indexOf('时间轴') >= 0) label = '行程时间轴';
+      else if (lower.indexOf('budget') >= 0 || lower.indexOf('预算') >= 0) label = '预算构成图';
+      else label = '图表';
+    }
+    nm.textContent = label;
+    top.appendChild(icon); top.appendChild(nm);
+    const meta = document.createElement('div'); meta.className = 'fmeta';
+    meta.textContent = f.name + ' · ' + f.size + ' KB';
+    card.appendChild(top); card.appendChild(meta);
+    if (isImage) {
+      const img = document.createElement('img');
+      img.src = '/output/' + encodeURIComponent(f.name);
+      img.alt = f.name;
+      card.appendChild(img);
+    }
+    const acts = document.createElement('div'); acts.className = 'acts';
+    const open = document.createElement('a');
+    open.className = 'ghost'; open.href = '/output/' + encodeURIComponent(f.name);
+    open.target = '_blank'; open.textContent = isImage ? '查看大图' : '查看文档';
+    open.style.textDecoration = 'none';
+    const dl = document.createElement('a');
+    dl.className = 'ghost'; dl.href = '/output/' + encodeURIComponent(f.name);
+    dl.download = f.name; dl.textContent = '下载';
+    dl.style.textDecoration = 'none';
+    acts.appendChild(open); acts.appendChild(dl);
+    card.appendChild(acts);
+    box.appendChild(card);
+  });
+}
+
+/* ---------- 右侧统计栏 ---------- */
+function renderStats(s) {
+  const it = s && s.itinerary;
+  const bd = s && s.budget;
+
+  if (it) {
+    $('stTitle').textContent = (it.city || '本次') + (it.days ? ' ' + it.days + ' 日方案' : '方案');
+    let count = 0;
+    (it.day_list || []).forEach(function (d) { count += (d.spots || []).length; });
+    $('stSub').textContent = count + ' 个景点 · ' + (it.days || 0) + ' 天';
+  }
+
+  if (bd && bd.items && bd.items.length) {
+    $('stTotal').textContent = '合计 ' + bd.total + ' 元';
+    const box = $('stBudget');
+    box.innerHTML = '';
+    const amounts = bd.items.map(function (x) { return x.amount; });
+    const max = Math.max.apply(null, amounts.concat([1]));
+    bd.items.forEach(function (x) {
+      const row = document.createElement('div'); row.className = 'bar-row';
+      const bl = document.createElement('div'); bl.className = 'bl';
+      const n1 = document.createElement('span'); n1.textContent = x.name;
+      const n2 = document.createElement('span'); n2.textContent = x.amount + ' 元';
+      bl.appendChild(n1); bl.appendChild(n2);
+      const tr = document.createElement('div'); tr.className = 'tr';
+      const fill = document.createElement('i');
+      fill.style.width = Math.max(3, Math.round(x.amount / max * 100)) + '%';
+      tr.appendChild(fill);
+      row.appendChild(bl); row.appendChild(tr);
+      box.appendChild(row);
+    });
+  }
+
+  if (it && it.day_list && it.day_list.length) {
+    const box = $('stDays');
+    box.innerHTML = '';
+    const mins = it.day_list.map(function (d) { return d.minutes; });
+    const max = Math.max.apply(null, mins.concat([1]));
+    it.day_list.forEach(function (d) {
+      const wrap = document.createElement('div'); wrap.className = 'st-day';
+      const val = document.createElement('div'); val.className = 'val'; val.textContent = d.minutes;
+      const col = document.createElement('div'); col.className = 'col';
+      col.style.height = Math.max(8, Math.round(d.minutes / max * 58)) + 'px';
+      const cap = document.createElement('div'); cap.className = 'cap'; cap.textContent = 'D' + d.index;
+      wrap.appendChild(val); wrap.appendChild(col); wrap.appendChild(cap);
+      box.appendChild(wrap);
+    });
+  }
+
+  const doc = lastFiles.filter(function (f) { return f.name.toLowerCase().slice(-5) === '.docx'; })[0];
+  const png = lastFiles.filter(function (f) { return f.name.indexOf('时间轴') >= 0; })[0];
+  if (doc) {
+    $('stExport').href = '/output/' + encodeURIComponent(doc.name);
+    $('stExport').setAttribute('download', doc.name);
+  }
+  if (png) { $('stTimeline').href = '/output/' + encodeURIComponent(png.name); }
+}
+
+/* ---------- 开始规划 ---------- */
+function stopTimer() { if (ticker) { clearInterval(ticker); ticker = null; } }
+
+$('run').onclick = function () {
+  if (es) { es.close(); es = null; }
+  stopTimer();
+  $('log').innerHTML = '';
+  $('chain').innerHTML = '';
+  $('barFill').style.width = '0%';
+  stepCount = 0; planSteps = [];
+
+  const task = $('task').value.trim() || EXAMPLES[0];
+  $('runTask').textContent = task;
+  setState('running');
+  $('processCard').open = true;
+  startedAt = Date.now();
+  ticker = setInterval(function () {
+    $('runElapsed').textContent = ((Date.now() - startedAt) / 1000).toFixed(1) + ' 秒';
+  }, 100);
+
+  const mode = $('mock').checked ? 'mock' : 'llm';
+  es = new EventSource('/run?task=' + encodeURIComponent(task) + '&mode=' + mode);
+
+  es.onmessage = function (e) {
+    const ev = JSON.parse(e.data);
+    const d = ev.data || {};
+
+    if (ev.kind === 'start') {
+      $('barText').textContent = '正在规划…';
+    } else if (ev.kind === 'plan') {
+      renderChain(d.steps);
+    } else if (ev.kind === 'plan_progress') {
+      updateChain(d.done, d.total);
+    } else if (ev.kind === 'thinking') {
+      $('barText').textContent = '第 ' + d.step + ' 步 · 思考中…';
+    } else if (ev.kind === 'tool_call') {
+      $('barText').textContent = '第 ' + d.step + ' 步 · 调用 ' + d.name;
+    } else if (ev.kind === 'tool_result') {
+      stepCount += 1;
+      addRow(String(d.step), d.name, d.result, d.ok);
+      $('barText').textContent = '第 ' + d.step + ' 步 · ' + d.name + (d.ok ? ' 完成' : ' 失败');
+    } else if (ev.kind === 'final') {
+      $('resTitle').textContent = '规划完成';
+      $('resTag').textContent = stepCount + ' 项校验通过';
+      $('resMeta').textContent = '用时 ' + ((Date.now() - startedAt) / 1000).toFixed(1) + ' 秒';
+    } else if (ev.kind === 'files') {
+      renderResult(d.files);
+    } else if (ev.kind === 'error') {
+      $('resTitle').textContent = '执行出错';
+      $('resTag').textContent = '失败';
+      addRow(String(stepCount + 1), 'error', d.message, false);
+    } else if (ev.kind === 'done') {
+      stopTimer();
+      setState('result');
+      $('processCard').open = false;
+      $('run').disabled = false;
+      $('run').textContent = '重新规划';
+      history.unshift({ task: task, ts: Date.now(), steps: stepCount });
+      saveHistory();
+      renderHistory();
+      fetch('/stats').then(function (r) { return r.json(); }).then(renderStats).catch(function () {});
+      if (es) { es.close(); es = null; }
+    }
+  };
+
+  es.onerror = function () {
+    if (!es) return;
+    stopTimer();
+    addRow('!', '连接中断', '与服务端的连接断开，请检查启动窗口中的报错', false);
+    $('run').disabled = false;
+    $('run').textContent = '重新规划';
+    es.close(); es = null;
+  };
+};
+
+$('newBtn').onclick = function () {
+  $('task').value = '';
+  $('log').innerHTML = '';
+  $('chain').innerHTML = '';
+  $('resCards').innerHTML = '';
+  $('run').textContent = '开始规划';
+  setState('input');
+  renderHistory();
+};
+
+/* ---------- 设置：选择大模型 ---------- */
+const MODEL_PRESETS = [
+  { name: 'DeepSeek Flash', desc: '便宜快速，推荐', base: 'https://api.deepseek.com', model: 'deepseek-flash', key: 'sk-...' },
+  { name: 'DeepSeek V4 Pro', desc: '更强，单价更高', base: 'https://api.deepseek.com', model: 'deepseek-v4-pro', key: 'sk-...' },
+  { name: '通义千问', desc: '阿里云 DashScope', base: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus', key: 'sk-...' },
+  { name: '智谱 GLM', desc: 'glm-4-flash 有免费额度', base: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash', key: '填写智谱的 key' },
+  { name: 'Moonshot Kimi', desc: '长上下文', base: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k', key: 'sk-...' },
+  { name: 'OpenAI', desc: '需要海外网络', base: 'https://api.openai.com/v1', model: 'gpt-4o-mini', key: 'sk-...' },
+  { name: '本地 Ollama', desc: '不联网、不花钱', base: 'http://localhost:11434/v1', model: 'qwen2.5:7b', key: '本地模型不需要，随便填 ollama' }
+];
+
+function normBase(s) {
+  let t = (s || '').trim().toLowerCase();
+  while (t.length && t.charAt(t.length - 1) === '/') { t = t.slice(0, -1); }
+  return t;
+}
+
+function renderPresets(currentBase) {
+  const box = $('cfgPresets');
+  box.innerHTML = '';
+  MODEL_PRESETS.forEach(function (p) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'preset' + (normBase(currentBase) && normBase(currentBase) === normBase(p.base) ? ' active' : '');
+    const nm = document.createElement('div'); nm.className = 'p-name'; nm.textContent = p.name;
+    const ds = document.createElement('div'); ds.className = 'p-desc'; ds.textContent = p.desc;
+    btn.appendChild(nm); btn.appendChild(ds);
+    btn.onclick = function () {
+      $('cfgBase').value = p.base;
+      $('cfgModel').value = p.model;
+      $('cfgKey').placeholder = p.key;
+      const all = box.querySelectorAll('.preset');
+      for (let i = 0; i < all.length; i++) { all[i].classList.remove('active'); }
+      btn.classList.add('active');
+      $('cfgMsg').className = 'dlg-msg';
+      $('cfgMsg').textContent = '已选择 ' + p.name + '，填入 Key 后保存即可。';
+    };
+    box.appendChild(btn);
+  });
+}
+
+function openConfig() {
+  $('cfgMsg').textContent = '';
+  $('cfgMsg').className = 'dlg-msg';
+  $('cfgKey').value = '';
+  $('cfgHint').textContent = '正在读取当前配置…';
+  renderPresets(null);
+  $('cfgMask').style.display = 'flex';
+  fetch('/config').then(function (r) { return r.json(); }).then(function (d) {
+    $('cfgKey').placeholder = d.has_key ? ('已设置 ' + d.key_hint + '，留空则不修改') : 'sk-...';
+    $('cfgBase').value = d.base_url || '';
+    $('cfgModel').value = d.model || '';
+    $('cfgHint').textContent = d.has_key
+      ? '已配置 Key，可以关闭「离线模拟模式」使用真模型。'
+      : '尚未配置 Key，当前仅可使用离线模拟模式（写死的演示剧本）。';
+    renderPresets(d.base_url || '');
+  }).catch(function () {
+    $('cfgHint').textContent = '读取配置失败，但仍可选择并保存。';
+    renderPresets(null);
+  });
+}
+function closeConfig() { $('cfgMask').style.display = 'none'; }
+
+$('cfgBtn').onclick = openConfig;
+$('cfgCancel').onclick = closeConfig;
+$('cfgMask').onclick = function (e) { if (e.target === $('cfgMask')) closeConfig(); };
+
+$('cfgFetchModels').onclick = function () {
+  const btn = this;
+  const sel = $('cfgModelList');
+  btn.disabled = true; btn.textContent = '获取中…';
+  $('cfgMsg').className = 'dlg-msg';
+  $('cfgMsg').textContent = '正在向服务商查询可用模型…';
+  fetch('/models', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ base_url: $('cfgBase').value.trim(), api_key: $('cfgKey').value.trim() })
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    if (d.ok && d.models && d.models.length) {
+      sel.innerHTML = '';
+      d.models.forEach(function (m) {
+        const o = document.createElement('option'); o.value = m; o.textContent = m; sel.appendChild(o);
+      });
+      if (d.models.indexOf($('cfgModel').value.trim()) >= 0) sel.value = $('cfgModel').value.trim();
+      sel.style.display = 'block';
+      sel.onchange = function () { $('cfgModel').value = sel.value; };
+      $('cfgMsg').className = 'dlg-msg ok';
+      $('cfgMsg').textContent = '找到 ' + d.models.length + ' 个可用模型，从下拉里选一个。';
+    } else {
+      sel.style.display = 'none';
+      $('cfgMsg').className = 'dlg-msg err';
+      $('cfgMsg').textContent = (d.error || '没有返回模型列表') + '（可直接手填模型名）';
+    }
+  }).catch(function (e) {
+    sel.style.display = 'none';
+    $('cfgMsg').className = 'dlg-msg err';
+    $('cfgMsg').textContent = '查询失败：' + e;
+  }).finally(function () {
+    btn.disabled = false; btn.textContent = '获取可用列表';
+  });
+};
+
+$('cfgSave').onclick = function () {
+  const btn = this;
+  btn.disabled = true;
+  $('cfgMsg').className = 'dlg-msg';
+  $('cfgMsg').textContent = '保存中…';
+  fetch('/config', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      api_key: $('cfgKey').value.trim(),
+      base_url: $('cfgBase').value.trim(),
+      model: $('cfgModel').value.trim()
+    })
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    if (d.ok) {
+      $('cfgMsg').className = 'dlg-msg ok';
+      $('cfgMsg').textContent = '已保存并立即生效：关闭「离线模拟模式」即可使用真模型。';
+      if (d.status && d.status.has_key) {
+        $('cfgKey').value = '';
+        $('cfgKey').placeholder = '已设置 ' + d.status.key_hint + '，留空则不修改';
+      }
+    } else {
+      $('cfgMsg').className = 'dlg-msg err';
+      $('cfgMsg').textContent = d.error || '保存失败';
+    }
+  }).catch(function (e) {
+    $('cfgMsg').className = 'dlg-msg err';
+    $('cfgMsg').textContent = '网络错误：' + e;
+  }).finally(function () { btn.disabled = false; });
+};
+
+/* 启动 */
+loadHistory();
+setState('input');
+</script>
+</body>
+</html>
+"""
+
+
+
+
+
+
+
+
 
 def list_outputs(since: float | None = None) -> list[dict]:
     """列出 output/ 里的成品。
@@ -806,6 +1703,9 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             return self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
 
+        if path in ("/v2", "/v2/"):
+            return self._send(200, PAGE_V2.encode("utf-8"), "text/html; charset=utf-8")
+
         if path == "/info":
             body = json.dumps({
                 "tools": [{"name": t.name, "description": t.description} for t in TOOLS.values()],
@@ -815,6 +1715,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/config":
             body = json.dumps(config_status(), ensure_ascii=False).encode("utf-8")
+            return self._send(200, body, "application/json; charset=utf-8")
+
+        if path == "/stats":
+            body = json.dumps(load_stats(), ensure_ascii=False).encode("utf-8")
             return self._send(200, body, "application/json; charset=utf-8")
 
         if path.startswith("/output/"):

@@ -26,17 +26,30 @@ class Turn:
     tool_calls: list[ToolCall] = field(default_factory=list)
 
 
+def _clean(value: str) -> str:
+    """去掉粘贴时混进来的空白与中文（比如从网页复制时带上的「复制」二字）。
+
+    HTTP 头只允许 ASCII，混入中文会导致 UnicodeEncodeError，而且报错信息极难看懂。
+    """
+    return "".join(ch for ch in (value or "") if 32 < ord(ch) < 127).strip()
+
+
 class LLMClient:
     def __init__(self, api_key: str | None = None, base_url: str | None = None,
                  model: str | None = None):
-        self.api_key = api_key or os.getenv("LLM_API_KEY", "")
-        self.base_url = base_url or os.getenv("LLM_BASE_URL", "https://api.deepseek.com")
-        self.model = model or os.getenv("LLM_MODEL", "deepseek-chat")
+        raw_key = api_key or os.getenv("LLM_API_KEY", "")
+        self.api_key = _clean(raw_key)
+        self.base_url = _clean(base_url or os.getenv("LLM_BASE_URL", "https://api.deepseek.com"))
+        self.model = _clean(model or os.getenv("LLM_MODEL", "deepseek-chat"))
+        if raw_key and raw_key != self.api_key and self.api_key:
+            print("提示：API Key 里混入了空格或中文，已自动去掉。建议检查 .env。")
         if not self.api_key:
             raise RuntimeError(
-                "没有找到 API Key。\n"
-                "  做法一：把 .env.example 复制成 .env，把 LLM_API_KEY 填上你的 key\n"
-                "  做法二：先用 --mock 模式跑通流程（不需要 key）"
+                "没有找到可用的 API Key。\n"
+                "  做法一：界面右上角「选择大模型」里粘贴 key\n"
+                "  做法二：把 .env.example 复制成 .env，填上 LLM_API_KEY\n"
+                "  做法三：先用离线模拟模式跑通流程（不需要 key）\n"
+                "  注意：key 只能是英文字母、数字和短横线，别把网页上的「复制」二字一起粘进来。"
             )
 
     def complete(self, messages, tools) -> Turn:
