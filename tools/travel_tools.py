@@ -15,6 +15,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import re
 import time
 import urllib.parse
 import urllib.request
@@ -68,6 +69,72 @@ def _num(value, default: float = 0.0) -> float:
             except ValueError:
                 return default
         return default
+
+
+# ---------------------------------------------------------------- 门票状态解析
+#
+# 「门票」这一列现在可以表达五种状态，含义完全不同，不能混为一谈：
+#
+#   "0"            免费            -> 确定不用花钱
+#   "30"           明确票价        -> 确定价格
+#   "不开放"        不对外开放      -> 压根不是景点（私宅/机关/未开放文保单位）
+#   "票价不明"      查不到/无公开价  -> 需要用户自己核实
+#   "可能30/45"     多个来源说法不一 -> 给出候选，让用户自己判断
+#   空字符串        未调研          -> 待补
+#
+# 为什么要分这么细：把「不开放」当景点排进行程是错的，
+# 把「票价不明」当 0 元会让预算偏低，把「多价」硬选一个会掩盖不确定性。
+
+PRICE_FREE = "免费"
+PRICE_CLOSED = "不开放"
+PRICE_UNKNOWN = "票价不明"
+PRICE_AMBIGUOUS_PREFIX = "可能"
+
+
+def _parse_price_cell(raw: str) -> dict:
+    """解析门票单元格，返回结构化状态。
+
+    返回：
+      {"kind": "free"|"priced"|"closed"|"unknown"|"ambiguous"|"empty",
+       "value": float|None,      # 可用于预算计算的金额（only priced/free）
+       "text": str}              # 给人看的显示文本
+    """
+    text = str(raw or "").strip()
+
+    if not text:
+        return {"kind": "empty", "value": None, "text": "待查"}
+
+    if text in (PRICE_FREE, "免费", "0元", "免票"):
+        return {"kind": "free", "value": 0.0, "text": "免费"}
+
+    if text in (PRICE_CLOSED, "不对外开放", "未开放", "已关闭"):
+        return {"kind": "closed", "value": None, "text": "不开放"}
+
+    if "不明" in text or "待查" in text or "未知" in text:
+        return {"kind": "unknown", "value": None, "text": "票价不明"}
+
+    # 多价：「可能30/45」或「可能70」或裸「30/45」
+    if text.startswith(PRICE_AMBIGUOUS_PREFIX) or "/" in text:
+        nums = re.findall(r"\d+(?:\.\d+)?", text)
+        if nums:
+            return {"kind": "ambiguous", "value": None,
+                    "text": "可能" + "/".join(nums[:3])}
+        return {"kind": "unknown", "value": None, "text": "票价不明"}
+
+    # 纯数字（含小数，如 8.5）
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        v = float(text)
+        if v == 0:
+            return {"kind": "free", "value": 0.0, "text": "免费"}
+        return {"kind": "priced", "value": v, "text": f"{v:g}元"}
+
+    # 兜底：能抽出数字就当有价
+    m = re.search(r"\d+(?:\.\d+)?", text)
+    if m:
+        v = float(m.group())
+        return {"kind": "priced", "value": v, "text": f"{v:.0f}元"}
+
+    return {"kind": "unknown", "value": None, "text": "票价不明"}
 
 
 def haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -591,49 +658,59 @@ class SearchSpots(Tool):
         wanted = _split_tags(tags)
         cap = _num(max_price, 0)
         picked = []
+        skipped_closed = 0
         for r in matched:
-            raw_price = (r["门票"] or "").strip()
-            # 空价格 = 票价待查，不能当成 0 元（免费）。两者含义完全不同：
-            # 「免费」会让人以为不用花钱，「待查」是提醒用户自己去确认。
-            if not raw_price:
-                price = None
-            else:
-                price = _num(raw_price, 0)
+            info = _parse_price_cell(r["门票"])
+            # 不开放的景点直接排除——它是私宅/机关/未开放文保单位，
+            # 排进行程会让用户白跑一趟。
+            if info["kind"] == "closed":
+                skipped_closed += 1
+                continue
+            price = info["value"]
             if cap and price is not None and price > cap:
                 continue
             r["_tags"] = _split_tags(r["标签"])
             r["_price"] = price
+            r["_price_info"] = info
             r["_minutes"] = int(_num(r["建议时长"], 90))
-            # 只有明确免费(0)才给免费加分；待查不加分
+            # 只有明确免费(0)才给免费加分
             r["_score"] = sum(2 for t in wanted if t in r["_tags"]) + (1 if price == 0 else 0)
             picked.append(r)
 
         if not picked:
+            extra = f"（另有 {skipped_closed} 个景点不对外开放，已排除）" if skipped_closed else ""
             raise ValueError(
-                f"{city} 没有符合条件（标签={tags or '不限'}，门票≤{cap or '不限'}）的景点，请放宽条件"
+                f"{city} 没有符合条件（标签={tags or '不限'}，门票≤{cap or '不限'}）的景点{extra}，请放宽条件"
             )
 
         picked.sort(key=lambda r: (-r["_score"], r["_price"] if r["_price"] is not None else 10**9, r["名称"]))
         picked = picked[: max(1, int(limit))]
 
-        lines = [f"{city} 共筛出 {len(picked)} 个景点（标签：{tags or '不限'}，门票上限：{cap or '不限'}）", ""]
-        lines.append(f"{'景点':<18}{'区域':<10}{'门票':>7}{'时长':>7}  标签")
-        lines.append("-" * 62)
+        head = f"{city} 共筛出 {len(picked)} 个景点（标签：{tags or '不限'}，门票上限：{cap or '不限'}）"
+        if skipped_closed:
+            head += f"\n已排除 {skipped_closed} 个不对外开放的地点（私宅/机关/未开放文保单位）"
+        lines = [head, ""]
+        lines.append(f"{'景点':<18}{'区域':<10}{'门票':>10}{'时长':>7}  标签")
+        lines.append("-" * 66)
         for r in picked:
-            if r["_price"] is None:
-                price_text = "待查"
-            elif r["_price"] == 0:
-                price_text = "免费"
-            else:
-                price_text = f"{r['_price']:.0f}元"
+            price_text = r["_price_info"]["text"]
             lines.append(
-                f"{r['名称']:<18}{r['区域']:<10}{price_text:>7}{r['_minutes']:>6}分  {'|'.join(r['_tags'])}"
+                f"{r['名称']:<18}{r['区域']:<10}{price_text:>10}{r['_minutes']:>6}分  {'|'.join(r['_tags'])}"
             )
         known = [r["_price"] for r in picked if r["_price"] is not None]
-        unknown_n = sum(1 for r in picked if r["_price"] is None)
+        unknown_n = sum(1 for r in picked if r["_price_info"]["kind"] == "unknown")
+        ambig_n = sum(1 for r in picked if r["_price_info"]["kind"] == "ambiguous")
+        empty_n = sum(1 for r in picked if r["_price_info"]["kind"] == "empty")
         total_ticket = sum(known)
         lines.append("-" * 62)
-        tail = f"（另有 {unknown_n} 个景点票价待查，未计入）" if unknown_n else ""
+        parts = []
+        if unknown_n:
+            parts.append(f"{unknown_n} 个票价不明")
+        if ambig_n:
+            parts.append(f"{ambig_n} 个多来源报价不一（见「可能X/Y」）")
+        if empty_n:
+            parts.append(f"{empty_n} 个尚未调研")
+        tail = f"（另有 {'、'.join(parts)}，均未计入合计，请自行核实）" if parts else ""
         lines.append(
             f"以上景点门票合计 {total_ticket:.0f} 元／人，"
             f"总游览时长 {sum(r['_minutes'] for r in picked)} 分钟{tail}"
@@ -643,7 +720,7 @@ class SearchSpots(Tool):
             conf[r.get("置信度") or "参考"] = conf.get(r.get("置信度") or "参考", 0) + 1
         lines.append(
             f"门票置信度：已核 {conf['已核']}｜参考 {conf['参考']}｜待填 {conf['待填']}"
-            "（待查为暂无公开票价，需自行核实；参考为估算值，实际以景区公布为准）"
+            "（待填含「票价不明」与「多价待定」，需自行核实；参考为估算值，实际以景区公布为准）"
         )
         return "\n".join(lines)
 
@@ -1006,16 +1083,27 @@ class PlanItinerary(Tool):
             raise ValueError(f"没有城市「{city}」的数据。目前支持：{', '.join(cities)}")
 
         pool = []
+        excluded_closed = 0
         for r in rows:
             if r["名称"].strip() in banned:
                 continue
+            info = _parse_price_cell(r["门票"])
+            # 不对外开放的地点不进候选池——排进行程等于让用户白跑
+            if info["kind"] == "closed":
+                excluded_closed += 1
+                continue
             r["_tags"] = _split_tags(r["标签"])
-            # 空价格 = 待查，用 None 表示，不参与求和（与 search_spots 口径一致）
-            raw_price = (r["门票"] or "").strip()
-            r["_price"] = _num(raw_price, 0) if raw_price else None
+            r["_price"] = info["value"]
+            r["_price_info"] = info
             r["_minutes"] = int(_num(r["建议时长"], 90))
             r["_score"] = sum(2 for t in wanted if t in r["_tags"]) + (1 if r["_price"] == 0 else 0)
             pool.append(r)
+
+        if not pool:
+            raise ValueError(
+                f"没有城市「{city}」可安排的景点"
+                + (f"（{excluded_closed} 个地点不对外开放）" if excluded_closed else "")
+            )
 
         # 按区域分桶，桶内按评分从高到低
         by_area: dict[str, list[dict]] = defaultdict(list)
@@ -1133,9 +1221,19 @@ class PlanItinerary(Tool):
 
             move_text = f"，含路上约 {move_minutes} 分钟" if transfers else ""
             lines.append(f"### Day{i}｜{'、'.join(sorted(areas)) if areas else '你指定的地点'}")
-            ticket_text = "门票免费" if (known and price == 0 and not unknown_n) else f"门票 {price:.0f} 元/人"
+            # 门票口径：明确价才计入；不明/多价单独说明，不混入金额
+            day_ambig = sum(1 for s in day if s.get("_price_info", {}).get("kind") == "ambiguous")
+            ticket_text = (
+                "门票免费" if (known and price == 0 and not unknown_n and not day_ambig)
+                else f"门票 {price:.0f} 元/人"
+            )
+            notes_day = []
             if unknown_n:
-                ticket_text += f"（另有 {unknown_n} 个待查）"
+                notes_day.append(f"{unknown_n} 个票价不明")
+            if day_ambig:
+                notes_day.append(f"{day_ambig} 个多来源报价不一")
+            if notes_day:
+                ticket_text += f"（另有 {'、'.join(notes_day)}）"
             lines.append(
                 f"{' · '.join(s['名称'] for s in day)}｜游览约 {minutes // 60} 小时{move_text}，"
                 f"{ticket_text}"
@@ -1144,12 +1242,7 @@ class PlanItinerary(Tool):
             lines.append("| 景点 | 时长 | 门票 | 看点 | 衔接下一站 |")
             lines.append("| --- | --- | --- | --- | --- |")
             for spot_idx, s in enumerate(day):
-                if s["_price"] is None:
-                    price_text = "待查"
-                elif s["_price"] == 0:
-                    price_text = "免费"
-                else:
-                    price_text = f"{s['_price']:.0f} 元"
+                price_text = s["_price_info"]["text"] if "_price_info" in s else "待查"
                 note = notes.get(s["名称"], "") or "—"
                 if spot_idx < len(transfers):
                     t = transfers[spot_idx]
