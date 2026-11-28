@@ -592,40 +592,58 @@ class SearchSpots(Tool):
         cap = _num(max_price, 0)
         picked = []
         for r in matched:
-            price = _num(r["门票"], 0)
-            if cap and price > cap:
+            raw_price = (r["门票"] or "").strip()
+            # 空价格 = 票价待查，不能当成 0 元（免费）。两者含义完全不同：
+            # 「免费」会让人以为不用花钱，「待查」是提醒用户自己去确认。
+            if not raw_price:
+                price = None
+            else:
+                price = _num(raw_price, 0)
+            if cap and price is not None and price > cap:
                 continue
             r["_tags"] = _split_tags(r["标签"])
             r["_price"] = price
             r["_minutes"] = int(_num(r["建议时长"], 90))
+            # 只有明确免费(0)才给免费加分；待查不加分
             r["_score"] = sum(2 for t in wanted if t in r["_tags"]) + (1 if price == 0 else 0)
             picked.append(r)
 
         if not picked:
             raise ValueError(
-                f"{city} 没有符合条件（标签={tags or '不限'}, 门票≤{cap or '不限'}）的景点，请放宽条件"
+                f"{city} 没有符合条件（标签={tags or '不限'}，门票≤{cap or '不限'}）的景点，请放宽条件"
             )
 
-        picked.sort(key=lambda r: (-r["_score"], r["_price"], r["名称"]))
+        picked.sort(key=lambda r: (-r["_score"], r["_price"] if r["_price"] is not None else 10**9, r["名称"]))
         picked = picked[: max(1, int(limit))]
 
         lines = [f"{city} 共筛出 {len(picked)} 个景点（标签：{tags or '不限'}，门票上限：{cap or '不限'}）", ""]
         lines.append(f"{'景点':<18}{'区域':<10}{'门票':>7}{'时长':>7}  标签")
         lines.append("-" * 62)
         for r in picked:
-            price_text = "免费" if r["_price"] == 0 else f"{r['_price']:.0f}元"
+            if r["_price"] is None:
+                price_text = "待查"
+            elif r["_price"] == 0:
+                price_text = "免费"
+            else:
+                price_text = f"{r['_price']:.0f}元"
             lines.append(
                 f"{r['名称']:<18}{r['区域']:<10}{price_text:>7}{r['_minutes']:>6}分  {'|'.join(r['_tags'])}"
             )
-        total_ticket = sum(r["_price"] for r in picked)
+        known = [r["_price"] for r in picked if r["_price"] is not None]
+        unknown_n = sum(1 for r in picked if r["_price"] is None)
+        total_ticket = sum(known)
         lines.append("-" * 62)
-        lines.append(f"以上景点门票合计 {total_ticket:.0f} 元／人，总游览时长 {sum(r['_minutes'] for r in picked)} 分钟")
+        tail = f"（另有 {unknown_n} 个景点票价待查，未计入）" if unknown_n else ""
+        lines.append(
+            f"以上景点门票合计 {total_ticket:.0f} 元／人，"
+            f"总游览时长 {sum(r['_minutes'] for r in picked)} 分钟{tail}"
+        )
         conf = {"已核": 0, "参考": 0, "待填": 0}
         for r in picked:
             conf[r.get("置信度") or "参考"] = conf.get(r.get("置信度") or "参考", 0) + 1
         lines.append(
             f"门票置信度：已核 {conf['已核']}｜参考 {conf['参考']}｜待填 {conf['待填']}"
-            "（参考/待填为估算值，实际以景区公布为准）"
+            "（待查为暂无公开票价，需自行核实；参考为估算值，实际以景区公布为准）"
         )
         return "\n".join(lines)
 
@@ -992,7 +1010,9 @@ class PlanItinerary(Tool):
             if r["名称"].strip() in banned:
                 continue
             r["_tags"] = _split_tags(r["标签"])
-            r["_price"] = _num(r["门票"], 0)
+            # 空价格 = 待查，用 None 表示，不参与求和（与 search_spots 口径一致）
+            raw_price = (r["门票"] or "").strip()
+            r["_price"] = _num(raw_price, 0) if raw_price else None
             r["_minutes"] = int(_num(r["建议时长"], 90))
             r["_score"] = sum(2 for t in wanted if t in r["_tags"]) + (1 if r["_price"] == 0 else 0)
             pool.append(r)
@@ -1002,7 +1022,7 @@ class PlanItinerary(Tool):
         for r in pool:
             by_area[r["区域"].strip()].append(r)
         for bucket in by_area.values():
-            bucket.sort(key=lambda r: (-r["_score"], r["_price"]))
+            bucket.sort(key=lambda r: (-r["_score"], r["_price"] if r["_price"] is not None else 10**9))
 
         # 区域按"可游览总时长"降序
         area_order = sorted(by_area, key=lambda a: -sum(x["_minutes"] for x in by_area[a]))
@@ -1089,14 +1109,19 @@ class PlanItinerary(Tool):
         food_lines: list[tuple[int, str, list[str]]] = []
         total_ticket = 0.0
         total_transfer_cost = 0
+        total_unknown = 0
         for i, day in enumerate(itinerary, start=1):
             if not day:
                 lines.append(f"Day{i}：暂无可安排景点（景点数不足）")
                 continue
             areas = {s["区域"] for s in day if s["区域"].strip()}
             minutes = sum(s["_minutes"] for s in day)
-            price = sum(s["_price"] for s in day)
+            # 待查(None)不计入门票合计，避免把"不知道"算成 0 元
+            known = [s["_price"] for s in day if s["_price"] is not None]
+            price = sum(known)
+            unknown_n = sum(1 for s in day if s["_price"] is None)
             total_ticket += price
+            total_unknown += unknown_n
 
             # 先算当天景点之间的转移
             transfers = []
@@ -1108,15 +1133,23 @@ class PlanItinerary(Tool):
 
             move_text = f"，含路上约 {move_minutes} 分钟" if transfers else ""
             lines.append(f"### Day{i}｜{'、'.join(sorted(areas)) if areas else '你指定的地点'}")
+            ticket_text = "门票免费" if (known and price == 0 and not unknown_n) else f"门票 {price:.0f} 元/人"
+            if unknown_n:
+                ticket_text += f"（另有 {unknown_n} 个待查）"
             lines.append(
                 f"{' · '.join(s['名称'] for s in day)}｜游览约 {minutes // 60} 小时{move_text}，"
-                f"{'门票免费' if price == 0 else f'门票 {price:.0f} 元/人'}"
+                f"{ticket_text}"
             )
             lines.append("")
             lines.append("| 景点 | 时长 | 门票 | 看点 | 衔接下一站 |")
             lines.append("| --- | --- | --- | --- | --- |")
             for spot_idx, s in enumerate(day):
-                price_text = "免费" if s["_price"] == 0 else f"{s['_price']:.0f} 元"
+                if s["_price"] is None:
+                    price_text = "待查"
+                elif s["_price"] == 0:
+                    price_text = "免费"
+                else:
+                    price_text = f"{s['_price']:.0f} 元"
                 note = notes.get(s["名称"], "") or "—"
                 if spot_idx < len(transfers):
                     t = transfers[spot_idx]
@@ -1163,7 +1196,13 @@ class PlanItinerary(Tool):
                 if picks:
                     food_lines.append((i, "、".join(sorted(areas)), picks))
             lines.append("")
-        lines.append(f"门票合计约 {total_ticket:.0f} 元／人；未安排的景点可作备选。")
+        tail_unknown = (
+            f"（另有 {total_unknown} 个景点票价待查，未计入合计，请自行核实）"
+            if total_unknown else ""
+        )
+        lines.append(
+            f"门票合计约 {total_ticket:.0f} 元／人{tail_unknown}；未安排的景点可作备选。"
+        )
 
         # 门票置信度汇总：让成品能如实标注哪些价格是估算的
         used_spots = [s for day in itinerary for s in day]
