@@ -1357,6 +1357,29 @@ PAGE_V2 = """
   details.process summary::-webkit-details-marker{display:none}
   details.process summary .arrow{margin-left:auto;transition:.2s;color:var(--dim)}
   details.process[open] summary .arrow{transform:rotate(90deg)}
+
+  /* 方案文档预览（网页内直接读 Word 方案，不用下载） */
+  .doc-dot{width:20px;height:20px;border-radius:50%;background:rgba(16,185,129,.2);
+    display:flex;align-items:center;justify-content:center;font-size:11px;color:#6ee7b7}
+  .doc-body{padding:4px 22px 22px;max-height:70vh;overflow:auto;
+    border-top:1px solid rgba(255,255,255,.07)}
+  .doc-body .doc-hint{font-size:12.5px;color:var(--dim);padding:14px 0}
+  .doc-body .doc-err{font-size:12.5px;color:#fca5a5;padding:14px 0}
+  .doc-h{color:#eaf2ff;font-weight:700;line-height:1.45;margin:20px 0 10px}
+  .doc-title{font-size:20px;font-weight:800;color:#f2f7ff;margin:16px 0 6px;line-height:1.4}
+  .doc-h1{font-size:15.5px;border-left:3px solid var(--accent);padding-left:10px}
+  .doc-h2{font-size:14px;color:#bcd7f8}
+  .doc-p{font-size:13.5px;line-height:1.85;color:var(--text);margin:8px 0}
+  .doc-li{font-size:13.5px;line-height:1.85;color:var(--text);margin:5px 0 5px 4px;padding-left:18px;
+    position:relative}
+  .doc-li:before{content:"•";position:absolute;left:4px;color:var(--accent)}
+  .doc-img{display:block;max-width:100%;margin:14px 0;border-radius:10px;
+    border:1px solid var(--stroke);background:#fff}
+  .doc-table{width:100%;border-collapse:collapse;margin:12px 0;font-size:12.5px}
+  .doc-table th,.doc-table td{border:1px solid rgba(255,255,255,.14);padding:8px 10px;
+    text-align:left;color:var(--text);vertical-align:top;line-height:1.6}
+  .doc-table th{background:rgba(59,130,246,.2);font-weight:700;color:#dbeafe}
+  .doc-table tr:nth-child(even) td{background:rgba(255,255,255,.03)}
   .log{padding:0 16px 16px;display:flex;flex-direction:column;gap:8px;max-height:420px;overflow:auto}
   .row{
     display:grid;grid-template-columns:34px 62px minmax(0,1fr);gap:10px;align-items:start;
@@ -1558,6 +1581,16 @@ PAGE_V2 = """
       <div class="refine-hint" id="refineHint"></div>
     </section>
 
+    <!-- 方案文档（在网页内直接读，不用下载） -->
+    <details class="panel process only-result" id="docCard">
+      <summary>
+        <span class="doc-dot">▤</span>
+        查看方案文档
+        <span class="arrow">›</span>
+      </summary>
+      <div class="doc-body" id="docBody"></div>
+    </details>
+
     <!-- 执行过程（折叠） -->
     <details class="panel process" id="processCard">
       <summary>
@@ -1752,6 +1785,10 @@ function renderHistory() {
         $('resMeta').textContent = relTime(h.ts);
         renderResult(h.files, viewRunId);
         setState('result');
+        // 历史记录也有方案文档，跟着一起刷新预览
+        docLoadedKey = '';
+        $('docCard').open = true;
+        loadDoc();
         fetch('/stats' + (viewRunId ? ('?run=' + encodeURIComponent(viewRunId)) : ''))
           .then(function (r) { return r.json(); }).then(renderStats).catch(function () {});
       } else {
@@ -2020,11 +2057,117 @@ function renderStats(s) {
   const doc = lastFiles.filter(function (f) { return f.name.toLowerCase().slice(-5) === '.docx'; })[0];
   const png = lastFiles.filter(function (f) { return f.name.indexOf('时间轴') >= 0; })[0];
   if (doc) {
-    $('stExport').href = '/output/' + encodeURIComponent(doc.name);
+    // 用 fileUrl：历史记录的成品在 output/history/<id>/ 下，直接拼 /output/ 会 404
+    $('stExport').href = fileUrl(doc.name, viewRunId);
     $('stExport').setAttribute('download', doc.name);
   }
-  if (png) { $('stTimeline').href = '/output/' + encodeURIComponent(png.name); }
+  if (png) { $('stTimeline').href = fileUrl(png.name, viewRunId); }
 }
+
+/* ---------- 方案文档预览（网页内直接读 Word 方案） ---------- */
+let docLoadedKey = '';
+
+function docHint(text, isError) {
+  const box = $('docBody');
+  box.innerHTML = '';
+  const p = document.createElement('div');
+  p.className = isError ? 'doc-err' : 'doc-hint';
+  p.textContent = text;
+  box.appendChild(p);
+}
+
+function renderDoc(payload) {
+  const box = $('docBody');
+  box.innerHTML = '';
+  const blocks = payload.blocks || [];
+  if (!blocks.length) {
+    docHint('这份文档是空的，没有可显示的内容。', false);
+    return;
+  }
+  blocks.forEach(function (b) {
+    let el;
+    if (b.t === 'table') {
+      el = document.createElement('table');
+      el.className = 'doc-table';
+      const tb = document.createElement('tbody');
+      (b.rows || []).forEach(function (row, ri) {
+        const tr = document.createElement('tr');
+        row.forEach(function (cellText) {
+          const cell = document.createElement(ri === 0 ? 'th' : 'td');
+          cell.textContent = cellText;
+          tr.appendChild(cell);
+        });
+        tb.appendChild(tr);
+      });
+      el.appendChild(tb);
+      box.appendChild(el);
+      return;
+    }
+    if (b.t === 'img') {
+      el = document.createElement('img');
+      el.className = 'doc-img';
+      el.src = b.src;
+      el.alt = '文档插图';
+      box.appendChild(el);
+      return;
+    }
+    if (b.t === 'title') { el = document.createElement('div'); el.className = 'doc-title'; }
+    else if (b.t === 'h1') { el = document.createElement('div'); el.className = 'doc-h doc-h1'; }
+    else if (b.t === 'h2') { el = document.createElement('div'); el.className = 'doc-h doc-h2'; }
+    else if (b.t === 'li') { el = document.createElement('div'); el.className = 'doc-li'; }
+    else { el = document.createElement('div'); el.className = 'doc-p'; }
+    // 用 run 还原粗体；没有 runs 就退回整段文字
+    const runs = b.runs || [];
+    if (runs.length) {
+      runs.forEach(function (r) {
+        if (r.bold) {
+          const st = document.createElement('strong');
+          st.textContent = r.text;
+          el.appendChild(st);
+        } else {
+          el.appendChild(document.createTextNode(r.text));
+        }
+      });
+    } else {
+      el.textContent = b.text || '';
+    }
+    box.appendChild(el);
+  });
+}
+
+function loadDoc() {
+  const doc = (lastFiles || []).filter(function (f) {
+    return f.name.toLowerCase().slice(-5) === '.docx';
+  })[0];
+  if (!doc) {
+    docLoadedKey = '';
+    docHint('本次没有生成方案文档。可以先点上方「开始规划」跑一次。', false);
+    return;
+  }
+  const key = (viewRunId || '') + '/' + doc.name;
+  if (key === docLoadedKey) { return; }
+  docLoadedKey = key;
+
+  docHint('正在读取方案文档…', false);
+  let url = '/doc?name=' + encodeURIComponent(doc.name);
+  if (viewRunId) { url += '&run=' + encodeURIComponent(viewRunId); }
+  fetch(url).then(function (r) { return r.json(); }).then(function (d) {
+    if (!d.ok) {
+      docLoadedKey = '';
+      docHint('读取失败：' + (d.error || '未知原因'), true);
+      return;
+    }
+    renderDoc(d);
+  }).catch(function (e) {
+    docLoadedKey = '';
+    docHint('读取失败：' + e, true);
+  });
+}
+
+// 首次展开时才解析，避免没看也要跑一遍
+$('docCard').addEventListener('toggle', function () {
+  if ($('docCard').open) { loadDoc(); }
+});
 
 /* ---------- 必去地点 ---------- */
 let mustList = [];
@@ -2148,6 +2291,9 @@ function startRun(explicitTask, refId) {
   $('log').innerHTML = '';
   $('chain').innerHTML = '';
   $('resCards').innerHTML = '';
+  // 清掉上一版的方案文档，避免新结果出来前显示旧文档
+  docLoadedKey = '';
+  $('docBody').innerHTML = '';
   $('stBudget').innerHTML = '';
   $('stDays').innerHTML = '';
   $('stTotal').textContent = '';
@@ -2198,6 +2344,9 @@ function startRun(explicitTask, refId) {
       lastRunId = d.run_id || '';
       viewRunId = lastRunId;
       renderResult(lastFiles, lastRunId);
+      // 新结果到达：清掉上次的缓存标记，等面板展开时重新解析
+      docLoadedKey = '';
+      if ($('docCard').open) { loadDoc(); }
     } else if (ev.kind === 'error') {
       $('resTitle').textContent = '执行出错';
       $('resTag').textContent = '失败';
@@ -2206,6 +2355,9 @@ function startRun(explicitTask, refId) {
       stopTimer();
       setState('result');
       $('processCard').open = false;
+      // 方案文档是本次的新产物，默认展开让用户直接看到
+      $('docCard').open = true;
+      loadDoc();
       $('run').disabled = false;
       $('run').textContent = '重新规划';
       const entry = { task: task, ts: Date.now(), steps: stepCount, id: lastRunId, files: lastFiles };
@@ -2460,6 +2612,142 @@ def list_outputs(since: float | None = None) -> list[dict]:
     return items
 
 
+# ---------------------------------------------------------------- 方案文档预览
+#
+# 把导出好的 .docx 拆成有序的块列表，交给前端渲染，让用户在浏览器里直接读方案，
+# 不用下载 / 打开 Word。
+#
+# 为什么不用 mammoth.js / docx.js：那需要 Node 构建或 CDN，
+# 会破坏"零第三方依赖、离线可跑"这个卖点。python-docx 本来就在
+# requirements.txt 里（导出 Word 用的就是它），直接复用它来读。
+
+DOCX_BLOCK_TYPES = {
+    "Title": "title",
+    "Heading 1": "h1",
+    "Heading 2": "h2",
+    "Heading 3": "h2",
+    "List Bullet": "li",
+}
+
+
+def _image_data_uri(part, content_type: str) -> str:
+    import base64
+    data = base64.b64encode(part.blob).decode("ascii")
+    return f"data:{content_type or 'image/png'};base64,{data}"
+
+
+def _paragraph_runs(para) -> list[dict]:
+    """取段落的文字片段，保留粗体标记（文档用粗体区分「证件」「电子」这类标签）。"""
+    runs = []
+    for run in para.runs:
+        text = run.text
+        if not text:
+            continue
+        runs.append({"text": text, "bold": bool(run.bold)})
+    return runs
+
+
+def parse_docx_blocks(path: Path) -> dict:
+    """把一个 .docx 解析成前端可直接渲染的有序块列表。
+
+    按 body 里子元素的**原始顺序**遍历（段落与表格交替出现），
+    这样还原出来的顺序和 Word 里看到的一致。
+
+    返回 {"title": str, "blocks": [...]}
+    """
+    try:
+        from docx import Document
+        from docx.oxml.ns import qn
+        from docx.table import Table
+        from docx.text.paragraph import Paragraph
+    except ImportError as exc:
+        raise RuntimeError("缺少 python-docx，请先执行：pip install python-docx") from exc
+
+    doc = Document(str(path))
+    body = doc.element.body
+
+    # rId -> 图片部分的映射，用于把段落里的图片取出来
+    image_parts: dict[str, object] = {}
+    try:
+        for rid, rel in doc.part.rels.items():
+            if "image" in rel.reltype:
+                image_parts[rid] = rel.target_part
+    except Exception:
+        pass
+
+    blocks: list[dict] = []
+    title = ""
+
+    for child in body.iterchildren():
+        tag = child.tag.split("}")[-1]
+
+        if tag == "p":
+            para = Paragraph(child, doc)
+            style = para.style.name if para.style is not None else "Normal"
+
+            # 图片优先：本项目的文档里图片是单独成段的
+            blips = child.findall(".//" + qn("a:blip"))
+            if blips:
+                for blip in blips:
+                    rid = blip.get(qn("r:embed"))
+                    part = image_parts.get(rid)
+                    if part is None:
+                        continue
+                    try:
+                        src = _image_data_uri(part, getattr(part, "content_type", ""))
+                    except Exception:
+                        continue
+                    blocks.append({"t": "img", "src": src})
+                # 图片段里若还有文字，也一并保留
+                if not para.text.strip():
+                    continue
+
+            text = para.text.strip()
+            if not text:
+                continue
+
+            kind = DOCX_BLOCK_TYPES.get(style, "p")
+            if kind == "title" and not title:
+                title = text
+            blocks.append({"t": kind, "runs": _paragraph_runs(para), "text": text})
+
+        elif tag == "tbl":
+            table = Table(child, doc)
+            rows: list[list[str]] = []
+            for row in table.rows:
+                cells = [cell.text.strip() for cell in row.cells]
+                if any(cells):
+                    rows.append(cells)
+            if rows:
+                blocks.append({"t": "table", "rows": rows})
+
+    return {"title": title, "blocks": blocks}
+
+
+def doc_url_path(name: str, run_id: str = "") -> Path | None:
+    """把「文件名 + 可选历史 id」解析成本地绝对路径，非法则返回 None。
+
+    与 /output/ 路由同一套安全检查：解析后必须仍落在允许的根目录下。
+    """
+    raw = str(name or "").strip()
+    if not raw or not raw.lower().endswith(".docx"):
+        return None
+
+    base = OUTPUT
+    safe = "".join(ch for ch in str(run_id or "") if ch.isdigit() or ch == "-")
+    if safe:
+        base = HISTORY_DIR / safe
+    if not base.is_dir():
+        return None
+
+    target = (base / raw).resolve()
+    if base.resolve() not in target.parents:
+        return None
+    if not target.is_file():
+        return None
+    return target
+
+
 def shutdown_allowed() -> bool:
     """「退出」按钮和 /shutdown 接口是否可用。
 
@@ -2530,6 +2818,37 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/profile":
             body = json.dumps(load_profile(), ensure_ascii=False).encode("utf-8")
+            return self._send(200, body, "application/json; charset=utf-8")
+
+        if path == "/doc":
+            # 把 .docx 解析成有序块，供前端在网页内直接展示方案文档
+            query = parse_qs(parsed.query)
+            name = (query.get("name") or [""])[0]
+            run_id = (query.get("run") or [""])[0]
+
+            target = doc_url_path(unquote(name), run_id)
+            if target is None:
+                body = json.dumps(
+                    {"ok": False, "error": "找不到该文档，或文件名不合法"},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                return self._send(404, body, "application/json; charset=utf-8")
+
+            try:
+                parsed_doc = parse_docx_blocks(target)
+            except Exception as exc:
+                body = json.dumps(
+                    {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                return self._send(500, body, "application/json; charset=utf-8")
+
+            body = json.dumps({
+                "ok": True,
+                "name": target.name,
+                "title": parsed_doc["title"],
+                "blocks": parsed_doc["blocks"],
+            }, ensure_ascii=False).encode("utf-8")
             return self._send(200, body, "application/json; charset=utf-8")
 
         if path.startswith("/output/"):
