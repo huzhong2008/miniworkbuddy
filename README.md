@@ -30,6 +30,15 @@ python web_app.py
 >
 > 停止服务：点网页右上角「退出」，或双击 `停止.bat`。
 > 启动出问题时看 `output/server.log`。
+>
+> **改了界面（`web_app.py` 里的 HTML/JS）之后必须先跑：**
+>
+> ```powershell
+> python scripts/check_web_ui.py
+> ```
+>
+> 它会检查页面 JS 能否被浏览器正常解析。**页面里一个字符串写错，整个
+> `<script>` 块都会失效** —— 表现为按钮看得见但点不动、列表全部空白。
 
 ## 支持的城市
 

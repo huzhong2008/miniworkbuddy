@@ -1108,7 +1108,7 @@ function showStopped() {
 }
 
 document.getElementById('quitBtn').onclick = function () {
-  if (!window.confirm('停止后台服务？\n\n正在生成的任务会中断，未完成的成品不会保存。')) { return; }
+  if (!window.confirm('停止后台服务？正在生成的任务会中断，未完成的成品不会保存。')) { return; }
   fetch('/shutdown', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-TripCraft-Action': 'quit' },
@@ -1808,7 +1808,7 @@ function showStopped() {
 $('quitBtn').onclick = function () {
   // 用原生 confirm 而不是 askConfirm：askConfirm 带「以后不再询问」复选框，
   // 那个复选框写入的是 skipDeleteConfirm，会被删记录复用，语义串了。
-  if (!window.confirm('停止后台服务？\n\n正在生成的任务会中断，未完成的成品不会保存。')) { return; }
+  if (!window.confirm('停止后台服务？正在生成的任务会中断，未完成的成品不会保存。')) { return; }
   fetch('/shutdown', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-TripCraft-Action': 'quit' },
