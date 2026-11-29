@@ -3,33 +3,67 @@ chcp 65001 >nul
 title 途策 TripCraft - 更新并启动
 cd /d "%~dp0"
 
+rem Order matters: stop the old service, then git pull, then start.
+rem Otherwise the old process keeps holding port 8000, the new code cannot
+rem bind, and the browser silently shows the old build.
+rem NOTE: keep every rem line ASCII (see start.bat for the reason).
+
+set "PY="
+for /f "delims=" %%I in ('where python.exe 2^>nul') do if not defined PY set "PY=%%I"
+
 echo ==========================================
-echo   1. 正在拉取最新代码...
+echo   1. 停止正在运行的服务
+echo ==========================================
+if defined PY (
+  "%PY%" "stop_server.py" --quiet
+  if errorlevel 2 (
+    echo   [提示] 旧服务没能自动停止（共享模式或属于旧版本），
+    echo          若随后启动失败，请手动结束 pythonw.exe 再重试。
+  ) else (
+    echo   [OK] 旧服务已停止（本来没在运行也算正常）。
+  )
+) else (
+  echo   [提示] 找不到 python.exe，跳过停止步骤。
+)
+echo.
+
+echo ==========================================
+echo   2. 拉取最新代码
 echo ==========================================
 git pull
 if errorlevel 1 (
-    echo.
-    echo   [警告] 拉取失败！可能是网络连不上 GitHub。
-    echo          本次启动用的还是【本地现有代码】，不是最新版。
-    echo          如需更新，请等网络恢复后重新双击本脚本，
-    echo          或让搭档把改动的文件直接发给你。
-    echo.
+  echo.
+  echo   [警告] 拉取失败！可能是网络连不上 GitHub。
+  echo          本次启动用的还是【本地现有代码】，不是最新版。
+  echo          如需更新，请等网络恢复后重新双击本脚本，
+  echo          或让搭档把改动的文件直接发给你。
+  echo.
 ) else (
-    echo.
-    echo   [OK] 已拉取完成。
-    echo.
+  echo.
+  echo   [OK] 已拉取完成。
+  echo.
 )
 
 echo ==========================================
-echo   2. 正在重启服务...
+echo   3. 启动
 echo ==========================================
-set "MINIWORKBUDDY_NO_BROWSER=1"
-start "途策-Server" /min cmd /c "python web_app.py"
-ping -n 4 127.0.0.1 >nul
-start "" http://127.0.0.1:8000/
+set "PYW="
+for /f "delims=" %%I in ('where pythonw.exe 2^>nul') do if not defined PYW set "PYW=%%I"
+if not defined PYW (
+  for /f "delims=" %%I in ('where python.exe 2^>nul') do (
+    if not defined PYW if exist "%%~dpIpythonw.exe" set "PYW=%%~dpIpythonw.exe"
+  )
+)
 
-echo   界面已在浏览器打开。
-echo   停止：关闭最小化的「途策-Server」窗口
+if not defined PYW (
+  echo   [x] 找不到 pythonw.exe，请检查 Python 是否装好。
+  echo.
+  pause
+  exit /b 1
+)
+
+start "" /b "%PYW%" "launcher.pyw"
+echo   已在后台启动，浏览器稍后会自动打开。
+echo   停止服务：点界面右上角「退出」，或双击 停止.bat。
 echo.
-echo   按任意键关闭本窗口（服务继续运行）
-pause >nul
+exit /b 0

@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import os
 import shutil
+import sys
 import threading
 import time
 import webbrowser
@@ -33,8 +35,163 @@ OUTPUT = ROOT / "output"
 ENV_FILE = ROOT / ".env"
 PORT = 8000
 
+# main() 里会按 --lan / --port 覆盖这两个。
+# BIND_HOST 单独记一份：/shutdown 要判断"是不是只绑了本机回环"，
+# 共享模式（0.0.0.0）下不允许远程把服务关掉。
+BIND_HOST = "127.0.0.1"
+
+# 退出接口要求带这个自定义请求头。
+# 浏览器给跨域请求加自定义头会先发预检，别的网页伪造不了；
+# 单纯 <form> 或 <img> 也带不上自定义头。
+SHUTDOWN_HEADER = "X-TripCraft-Action"
+SHUTDOWN_TOKEN = "quit"
+
 # 模块加载时刻：用来判断"服务里跑的是不是最新代码"
 MODULE_LOADED_AT = time.time()
+
+# 用 pythonw（无控制台）启动时，所有 print / traceback 都落到这里。
+# output/ 已在 .gitignore 里。
+LOG_FILE = OUTPUT / "server.log"
+LOG_MAX_BYTES = 2 * 1024 * 1024
+
+
+class _Tee:
+    """把写入同时送到原始流和日志文件。
+
+    只判断 sys.stdout is None 是不够的：启动器可能把 pythonw 的 stdout
+    重定向到 NUL 或别的文件，那时 stdout 不是 None，但依然"看不见"。
+    所以只要有日志文件，就始终镜像一份。
+    """
+
+    def __init__(self, raw, log):
+        self._raw = raw
+        self._log = log
+
+    def write(self, text):
+        for stream in (self._raw, self._log):
+            if stream is None:
+                continue
+            try:
+                stream.write(text)
+            except Exception:
+                pass
+        return len(text) if text else 0
+
+    def flush(self):
+        for stream in (self._raw, self._log):
+            if stream is None:
+                continue
+            try:
+                stream.flush()
+            except Exception:
+                pass
+
+    def isatty(self):
+        # 委托给原流：包了真实终端时 isatty() 应该继续是 True，
+        # 否则有的库会据此关掉彩色输出/进度条。
+        try:
+            return bool(self._raw is not None and self._raw.isatty())
+        except Exception:
+            return False
+
+    def writable(self):
+        return True
+
+    def readable(self):
+        return False
+
+    def fileno(self):
+        # datetime/traceback 偶尔会碰 fileno()，原始流没有就直接报错
+        if self._raw is None:
+            raise OSError("no fileno")
+        return self._raw.fileno()
+
+
+def _stdout_is_pipe() -> bool:
+    """stdout 是不是父进程传来的管道（或干脆没有）。
+
+    管道必须接管：我们不退出，那个管道就一直不关，父进程的
+    subprocess.run() 会一直等到子进程结束（实测冻结 8 秒以上）。
+    普通重定向到文件不受此影响 —— 文件不会"等我们退出"。
+    """
+    try:
+        import stat as _stat
+        mode = os.fstat(1).st_mode
+        return _stat.S_ISFIFO(mode) or _stat.S_ISSOCK(mode)
+    except Exception:
+        # 拿不到就当作管道处理，宁可多接管也不要冒挂起的风险
+        return True
+
+
+def _ensure_streams() -> None:
+    """保证输出一定能被看见，否则崩溃会完全无痕。
+
+    四种情况：
+      1. pythonw 启动（无控制台）→ sys.stdout / sys.stderr 是 None，
+         print() 不报错但什么都不做，traceback 也直接丢弃
+      2. 有控制台但编码是 GBK → 打中文就抛 UnicodeEncodeError
+      3. stdout 被重定向到 NUL → 不是 None，但同样看不见
+      4. stdout 是父进程给的管道 → 我们不退出，那个管道就一直不关，
+         父进程的 subprocess.run() 会一直等下去
+
+    做法：
+      · 无控制台，或 stdout 是管道 → 用 os.dup2 把日志文件顶到 fd 1、2 上。
+        这一步同时解决第 3、4 种情况：进程不再持有那个继承来的管道，
+        父进程能立刻拿到 EOF。
+      · 有控制台，或只是普通重定向到文件 → 保留原流，转 UTF-8，
+        再镜像一份到 output/server.log。这样 `python web_app.py > x.txt`
+        该写 x.txt 还是写 x.txt，行为不变。
+
+    幂等：已经装好就直接返回，避免重复包一层导致日志出现双份。
+    """
+    if isinstance(sys.stdout, _Tee) or getattr(sys.stdout, "_tripcraft_log", False):
+        return
+
+    raw_out, raw_err = sys.stdout, sys.stderr
+
+    for stream in (raw_out, raw_err):
+        if stream is not None:
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+    # 什么时候必须接管 fd：没有 stdout，或者 stdout 是被父进程读的管道
+    must_take_over = raw_out is None or _stdout_is_pipe()
+
+    log = None
+    try:
+        OUTPUT.mkdir(parents=True, exist_ok=True)
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > LOG_MAX_BYTES:
+            # 只留最近这一段，避免日志无限膨胀
+            LOG_FILE.write_bytes(LOG_FILE.read_bytes()[-LOG_MAX_BYTES // 2:])
+        log = open(LOG_FILE, "a", encoding="utf-8", errors="replace", buffering=1)
+    except Exception:
+        log = None
+
+    if log is None:
+        if raw_out is None:
+            # 连日志都开不出来：至少别让服务因为 write 到 None 而崩
+            import io
+            sys.stdout = io.StringIO()
+            sys.stderr = sys.stdout
+        return
+
+    if must_take_over:
+        try:
+            fd = log.fileno()
+            os.dup2(fd, 1)
+            os.dup2(fd, 2)
+        except Exception:
+            pass
+        setattr(log, "_tripcraft_log", True)
+        sys.stdout = log
+        sys.stderr = log
+    else:
+        sys.stdout = _Tee(raw_out, log)
+        sys.stderr = _Tee(raw_err, log)
+
+    print(f"\n===== 服务启动 {time.strftime('%Y-%m-%d %H:%M:%S')} =====")
 
 
 def config_status() -> dict:
@@ -356,6 +513,27 @@ PAGE = """
     transition:border-color .15s,color .15s;
   }
   .cfg-btn:hover{border-color:var(--accent);color:var(--accent)}
+  .quit-btn{margin-left:8px;display:inline-flex;align-items:center;gap:6px}
+  .quit-btn svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2.2;
+    stroke-linecap:round;stroke-linejoin:round}
+  .quit-btn:hover{border-color:#dc2626;color:#dc2626}
+  .quit-btn[hidden]{display:none}
+  /* 服务停止后的整屏提示 */
+  #stopScreen{
+    display:none;position:fixed;inset:0;z-index:200;background:#f5f7fb;
+    align-items:center;justify-content:center;padding:24px;
+  }
+  #stopScreen.show{display:flex}
+  .stopbox{
+    background:#fff;border:1px solid var(--line);border-radius:16px;padding:30px 34px;
+    max-width:430px;text-align:center;box-shadow:0 20px 50px rgba(15,23,42,.16);
+  }
+  .stopbox .ic{font-size:34px;line-height:1;margin-bottom:12px}
+  .stopbox .ic svg{width:38px;height:38px;fill:none;stroke:#dc2626;stroke-width:2}
+  .stopbox h2{margin:0 0 10px;font-size:19px;color:#1f2937}
+  .stopbox p{margin:6px 0;color:#6b7280;font-size:13.5px;line-height:1.7}
+  .stopbox code{background:#f3f4f6;border-radius:5px;padding:1px 6px;
+    font-family:Consolas,monospace;font-size:12.5px;color:#374151}
   .mask{
     display:none;position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:50;
     align-items:center;justify-content:center;padding:20px;
@@ -445,6 +623,10 @@ PAGE = """
       <p class="sub">一句话 → 自动拆步骤 → 调用工具 → 交出一份可执行的行程方案</p>
     </div>
     <button id="cfgBtn" class="cfg-btn">⚙ 选择大模型</button>
+    <button id="quitBtn" class="cfg-btn quit-btn" title="停止后台服务">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v9"/><path d="M6.4 6.4a8 8 0 1 0 11.2 0"/></svg>
+      <span>退出</span>
+    </button>
   </header>
 
   <div class="caps">
@@ -481,6 +663,15 @@ PAGE = """
     <summary id="detailSummary">执行过程</summary>
     <div id="log"><div class="empty">执行过程会实时显示在这里。点「开始执行」试试。</div></div>
   </details>
+
+  <div id="stopScreen">
+    <div class="stopbox">
+      <div class="ic"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg></div>
+      <h2>服务已停止</h2>
+      <p>后台服务已经退出，可以关闭这个标签页了。</p>
+      <p>下次使用：双击桌面上的 <code>TripCraft</code> 图标。</p>
+    </div>
+  </div>
 
   <div class="mask" id="cfgMask">
     <div class="dialog">
@@ -739,9 +930,14 @@ fetch('/info').then(function (r) { return r.json(); }).then(function (d) {
   const chip = document.getElementById('toolCount');
   chip.textContent = d.tools.length + ' 个工具已就绪';
   if (d.built) { chip.title = '服务代码加载于 ' + d.built + '，如果刚改过代码请重启服务'; }
+  // 共享模式 / 演示模式下不允许退出，按钮直接藏起来
+  if (d.shutdown === false) { document.getElementById('quitBtn').hidden = true; }
 }).catch(function () {
   document.getElementById('toolCount').textContent = '工具信息不可用';
 });
+
+/* 退出（停止后台服务）的挂载点在本文件末尾 ——
+   它引用了 es / stopTimer，必须等这两个先声明。 */
 
 let es = null;
 let startedAt = 0;
@@ -894,12 +1090,36 @@ btn.onclick = function () {
   es.onerror = function () {
     if (!es) { return; }
     stopTimer();
-    addStep('s-fail', '!', '连接中断', '与服务器的连接断开了。请看启动服务的那个窗口里有没有报错。');
+    addStep('s-fail', '!', '连接中断', '与服务器的连接断开了。详情见 output/server.log。');
     es.close();
     es = null;
     btn.disabled = false;
     btn.textContent = '重新执行';
   };
+};
+
+/* ---------- 退出（停止后台服务） ----------
+   服务现在是无窗口后台进程，没有 cmd 窗口可关，所以由界面提供出口。
+   放在最后，确保 es / stopTimer 都已声明。 */
+function showStopped() {
+  if (es) { es.close(); es = null; }
+  stopTimer();
+  document.getElementById('stopScreen').classList.add('show');
+}
+
+document.getElementById('quitBtn').onclick = function () {
+  if (!window.confirm('停止后台服务？\n\n正在生成的任务会中断，未完成的成品不会保存。')) { return; }
+  fetch('/shutdown', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-TripCraft-Action': 'quit' },
+    body: '{}'
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    if (d.ok) { showStopped(); return; }
+    window.alert('没能停止服务：' + (d.error || '未知原因'));
+  }).catch(function () {
+    // 请求本身失败通常就是服务已经退出了，同样按已停止处理
+    showStopped();
+  });
 };
 </script>
 </body>
@@ -1186,6 +1406,31 @@ PAGE_V2 = """
   }
   .cfg-btn:hover{border-color:var(--accent);color:#e8f1ff}
 
+  /* 退出按钮（停止后台服务） */
+  .quit-btn svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2.2;
+    stroke-linecap:round;stroke-linejoin:round}
+  .quit-btn:hover{border-color:#f87171;color:#fca5a5;background:rgba(239,68,68,.12)}
+  .quit-btn[hidden]{display:none}
+
+  /* 服务停止后的整屏提示 */
+  #stopScreen{
+    display:none;position:fixed;inset:0;z-index:200;
+    background:radial-gradient(circle at 50% 0%,#12213a,#070c15 78%);
+    align-items:center;justify-content:center;padding:24px;
+  }
+  #stopScreen.show{display:flex}
+  .stopbox{
+    background:var(--panel);border:1px solid var(--stroke);border-radius:18px;
+    padding:34px 40px;max-width:440px;text-align:center;
+    box-shadow:0 24px 60px rgba(0,0,0,.55);
+  }
+  .stopbox .ic{font-size:34px;line-height:1;margin-bottom:14px}
+  .stopbox .ic svg{width:40px;height:40px;fill:none;stroke:#f87171;stroke-width:2}
+  .stopbox h2{margin:0 0 12px;font-size:20px;color:#eaf2ff}
+  .stopbox p{margin:7px 0;color:#9db0ca;font-size:13.5px;line-height:1.75}
+  .stopbox code{background:rgba(255,255,255,.08);border-radius:5px;padding:1px 7px;
+    font-family:Consolas,"Courier New",monospace;font-size:12.5px;color:#cfe0f5}
+
   /* 状态切换 */
   body[data-state="input"] .only-run,
   body[data-state="input"] .only-result{display:none}
@@ -1242,6 +1487,10 @@ PAGE_V2 = """
     <h1>途策 <span class="en">TripCraft</span></h1>
   </div>
   <button class="cfg-btn" id="cfgBtn">⚙ 选择大模型</button>
+  <button class="cfg-btn quit-btn" id="quitBtn" title="停止后台服务">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v9"/><path d="M6.4 6.4a8 8 0 1 0 11.2 0"/></svg>
+    <span>退出</span>
+  </button>
   <div class="pill" id="statusPill"><span class="dot"></span><span id="statusText">等待开始</span></div>
 </div>
 
@@ -1378,6 +1627,16 @@ PAGE_V2 = """
       <button class="ghost" id="askCancel">取消</button>
       <button class="primary" id="askOk" style="margin-left:0">确定</button>
     </div>
+  </div>
+</div>
+
+<!-- 服务已停止 -->
+<div id="stopScreen">
+  <div class="stopbox">
+    <div class="ic"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg></div>
+    <h2>服务已停止</h2>
+    <p>后台服务已经退出，可以关闭这个标签页了。</p>
+    <p>下次使用：双击桌面上的 <code>TripCraft</code> 图标。</p>
   </div>
 </div>
 
@@ -1534,7 +1793,34 @@ EXAMPLES.forEach(function (text, i) {
 
 fetch('/info').then(function (r) { return r.json(); }).then(function (d) {
   $('toolBadge').textContent = d.tools.length + ' 个工具就绪';
+  // 共享模式 / 演示模式下不允许退出，按钮直接藏起来
+  if (d.shutdown === false) { $('quitBtn').hidden = true; }
 }).catch(function () {});
+
+/* ---------- 退出（停止后台服务） ----------
+   服务现在是无窗口后台进程，没有 cmd 窗口可关，所以由界面提供出口。 */
+function showStopped() {
+  if (es) { es.close(); es = null; }
+  stopTimer();
+  $('stopScreen').classList.add('show');
+}
+
+$('quitBtn').onclick = function () {
+  // 用原生 confirm 而不是 askConfirm：askConfirm 带「以后不再询问」复选框，
+  // 那个复选框写入的是 skipDeleteConfirm，会被删记录复用，语义串了。
+  if (!window.confirm('停止后台服务？\n\n正在生成的任务会中断，未完成的成品不会保存。')) { return; }
+  fetch('/shutdown', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-TripCraft-Action': 'quit' },
+    body: '{}'
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    if (d.ok) { showStopped(); return; }
+    window.alert('没能停止服务：' + (d.error || '未知原因'));
+  }).catch(function () {
+    // 请求本身失败通常就是服务已经退出了，同样按已停止处理
+    showStopped();
+  });
+};
 
 /* ---------- 执行过程日志 ---------- */
 function addRow(step, tool, text, ok) {
@@ -2174,6 +2460,32 @@ def list_outputs(since: float | None = None) -> list[dict]:
     return items
 
 
+def shutdown_allowed() -> bool:
+    """「退出」按钮和 /shutdown 接口是否可用。
+
+    只绑本机回环时才允许；共享模式（0.0.0.0）或演示模式下关掉，
+    免得同一 WiFi 里任何人都能把别人的服务停掉。
+    """
+    if BIND_HOST not in ("127.0.0.1", "localhost", "::1"):
+        return False
+    if os.environ.get("MINIWORKBUDDY_DEMO") == "1":
+        return False
+    return True
+
+
+class Server(ThreadingHTTPServer):
+    """本机单实例 HTTP 服务。
+
+    allow_reuse_address 必须关掉：Windows 上 SO_REUSEADDR 的语义和 Linux
+    不同，它允许同一个端口被两个进程同时绑定（实测第二个 bind 照样成功），
+    重复双击启动器就会出现"两个服务抢 8000 端口"的诡异现象。
+    关掉之后第二个实例会拿到 WinError 10048，可以明确提示用户。
+    """
+
+    allow_reuse_address = False
+    daemon_threads = True
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -2199,8 +2511,11 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/info":
             body = json.dumps({
+                "app": "tripcraft",
                 "tools": [{"name": t.name, "description": t.description} for t in TOOLS.values()],
                 "built": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(MODULE_LOADED_AT)),
+                "shutdown": shutdown_allowed(),
+                "port": self.server.server_address[1],
             }, ensure_ascii=False).encode("utf-8")
             return self._send(200, body, "application/json; charset=utf-8")
 
@@ -2230,11 +2545,53 @@ class Handler(BaseHTTPRequestHandler):
 
         return self._send(404, b"not found")
 
+    def _shutdown(self):
+        """停止后台服务（供界面「退出」按钮和 停止.bat 调用）。
+
+        因为现在服务是无窗口后台进程，没有 cmd 窗口可关，所以必须有一个
+        明确的退出通道。四道校验，任何一道不过都不关：
+
+          1. 只绑了本机回环（共享模式 --lan 下拒绝，否则同网段的人能关你的服务）
+          2. 不是演示模式
+          3. 请求确实来自本机（防止反向代理转发进来的外部请求）
+          4. 带自定义请求头 X-TripCraft-Action: quit
+             —— 浏览器给跨域请求加自定义头会先发预检，别的网页伪造不了，
+                单纯 <form>/<img> 也带不上自定义头
+        """
+        def reply(code: int, payload: dict):
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            return self._send(code, body, "application/json; charset=utf-8")
+
+        if not shutdown_allowed():
+            return reply(403, {"ok": False, "error": "共享模式或演示模式下不允许退出服务"})
+
+        client = (self.client_address or ("",))[0]
+        if client not in ("127.0.0.1", "::1", "localhost"):
+            return reply(403, {"ok": False, "error": f"只允许本机退出，当前来源 {client}"})
+
+        if self.headers.get(SHUTDOWN_HEADER, "").strip() != SHUTDOWN_TOKEN:
+            return reply(400, {"ok": False, "error": f"缺少退出标记 {SHUTDOWN_HEADER}"})
+
+        # 先回包再关：反过来的话浏览器只会看到连接被重置，前端没法给出友好提示
+        reply(200, {"ok": True})
+        try:
+            self.wfile.flush()
+        except Exception:
+            pass
+        print(f"收到退出请求（来自 {client}），服务即将停止")
+        # 延迟一点点，让这次响应真正写出去
+        threading.Timer(0.15, self.server.shutdown).start()
+
     def do_POST(self):
-        """接收界面上的「选择大模型」。"""
+        """接收界面上的「选择大模型」，以及停止服务的「退出」。"""
         parsed = urlparse(self.path)
-        if parsed.path not in ("/config", "/models", "/profile", "/history/delete", "/history/clear"):
+        if parsed.path not in ("/config", "/models", "/profile", "/history/delete",
+                               "/history/clear", "/shutdown"):
             return self._send(404, b"not found")
+
+        # 退出：放在读 body 之前，因为它不需要 body，而且要在服务关掉前先回包
+        if parsed.path == "/shutdown":
+            return self._shutdown()
 
         # 演示模式：给别人用公网链接时，禁止改模型配置、删存档，避免被误改/恶意改
         import os
@@ -2389,26 +2746,36 @@ def lan_ip() -> str:
         return "127.0.0.1"
 
 
-def main() -> None:
-    import sys
+def main(argv: list[str] | None = None) -> int:
+    """启动网页服务。返回退出码：0 正常停止，1 启动失败。
 
+    argv 显式传入是为了让 launcher.pyw 能在同进程里带着参数调它，
+    也方便测试；不传时退回 sys.argv[1:]。
+    """
+    global BIND_HOST
+
+    _ensure_streams()
     load_env()
+
+    args = list(sys.argv[1:] if argv is None else argv)
 
     port = PORT
     bind = "127.0.0.1"
-    if "--lan" in sys.argv:
+    if "--lan" in args:
         bind = "0.0.0.0"  # 允许同一局域网内的其他电脑访问
-    if "--port" in sys.argv:
-        idx = sys.argv.index("--port")
-        if idx + 1 < len(sys.argv):
-            port = int(sys.argv[idx + 1])
+    if "--port" in args:
+        idx = args.index("--port")
+        if idx + 1 < len(args):
+            port = int(args[idx + 1])
+
+    BIND_HOST = bind
 
     try:
-        server = ThreadingHTTPServer((bind, port), Handler)
+        server = Server((bind, port), Handler)
     except OSError as exc:
         print(f"× 端口 {port} 启动失败：{exc}")
         print(f"  可能已经被占用，换个端口：python web_app.py --port {port + 1}")
-        return
+        return 1
 
     url = f"http://127.0.0.1:{port}"
     print("=" * 52)
@@ -2420,7 +2787,9 @@ def main() -> None:
         print(f"局域网访问： http://{lan_ip()}:{port}")
         print("            （同一 WiFi 下的电脑/手机都能打开）")
         print("            首次运行若弹防火墙提示，点“允许访问”")
-    print("停止服务：   Ctrl + C")
+        print("            共享模式下「退出」按钮已禁用，关掉本窗口即可停止")
+    else:
+        print("停止服务：   界面右上角「退出」，或双击 停止.bat")
     print("=" * 52)
 
     try:
@@ -2428,12 +2797,25 @@ def main() -> None:
             webbrowser.open(url)
     except Exception:
         pass
+
+    code = 0
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\n已停止")
-        server.server_close()
+        print("\n已停止（Ctrl+C）")
+    except Exception as exc:
+        # 无窗口模式下这里必须记下来，否则用户只看到窗口一闪就没了
+        import traceback
+        print(f"× 服务异常退出：{type(exc).__name__}: {exc}")
+        traceback.print_exc()
+        code = 1
+    finally:
+        try:
+            server.server_close()
+        except Exception:
+            pass
+    return code
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
