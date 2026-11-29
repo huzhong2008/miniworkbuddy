@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from .base import Tool
-from .travel_tools import _num, estimate_route
+from .travel_tools import _num, estimate_route, estimate_route_span
 
 
 class VerifyPlan(Tool):
@@ -98,20 +98,41 @@ class VerifyPlan(Tool):
             ))
 
         # ③-b 按线路重算，抓住"把单程当往返"这类错误
+        #
+        # 口径说明：这里不再只拿「高铁价」当基准。
+        # 加入普速火车后，同一条线路上普速硬座可能只有高铁的一半甚至三分之一
+        # （实测上海→北京：高铁 553 / 硬卧 296 / 硬座 152），
+        # 若仍与高铁价对比 ±40%，所有普速方案都会被误判为"算错"。
+        # 所以改成「合理区间」，落在区间内即通过。
+        #
+        # 代价：区间变宽后，"把单程当往返"这种恰好落在区间内的错误无法再判死
+        # （553 元既可能是高铁单程，也可能是普速往返）。所以额外给一条
+        # **提示**（不影响通过与否），把可疑情形点出来让模型自己确认。
         if transport_round_trip and origin and destination:
             try:
-                expected = estimate_route(origin, destination)
-                expected_round = expected["price"] * people_i * 2
-                diff_ratio = abs(transport_round_trip - expected_round) / max(expected_round, 1)
-                ok = diff_ratio <= 0.4
+                span = estimate_route_span(origin, destination)
+                low = span["low_price"] * people_i * 2
+                high = span["high_price"] * people_i * 2
+                ok = low * 0.9 <= transport_round_trip <= high * 1.1
                 checks.append((
                     ok,
-                    f"按线路重算：{origin}→{destination} 高铁人均单程约 {expected['price']:.0f} 元，"
-                    f"{people_i} 人往返应约 {expected_round:.0f} 元；申报 {transport_round_trip:.0f} 元"
-                    + ("，一致" if ok else f"，偏差 {diff_ratio * 100:.0f}%")
-                    + "（此处用本地参考价核算；若上游 compare_transport 用了 12306 实时价，"
-                      "两者有差异属正常，只要偏差在 40% 内即视为合理）"
+                    f"按线路重算：{origin}→{destination} 人均单程合理区间 "
+                    f"{span['low_price']:.0f}（普速硬座）~ {span['high_price']:.0f}（高铁/机票）元，"
+                    f"{people_i} 人往返应约 {low:.0f} ~ {high:.0f} 元；"
+                    f"申报 {transport_round_trip:.0f} 元"
+                    + ("，在合理区间内" if ok else "，超出合理区间")
+                    + "（本地参考价核算；上游若用 12306 实时价，差异属正常）"
                 ))
+
+                # 提示：申报值恰好等于某个「单程 × 人数」时，提醒确认是否漏了返程
+                one_way_like = span["high_price"] * people_i
+                if abs(transport_round_trip - one_way_like) / max(one_way_like, 1) <= 0.1:
+                    checks.append((
+                        True,
+                        f"提示：申报 {transport_round_trip:.0f} 元 ≈ "
+                        f"高铁单程 {span['high_price']:.0f} × {people_i} 人，"
+                        f"请确认是否漏算返程（若本来就只买单程，忽略此提示）"
+                    ))
             except Exception as exc:
                 checks.append((True, f"线路重算跳过（{exc}）"))
 

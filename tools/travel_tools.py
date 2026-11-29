@@ -238,6 +238,60 @@ def estimate_route(origin: str, destination: str) -> dict:
     return {"km": km, "price": price, "minutes": minutes}
 
 
+def estimate_route_span(origin: str, destination: str) -> dict:
+    """估算两城之间的「人均单程合理区间」，供自检工具复核用。
+
+    为什么要区间而不是单值：加入普速火车后，同一线路的票价跨度很大
+    （实测上海→北京：高铁 553、普速硬卧 296、硬座 152）。
+    只拿高铁价当基准会把合法的普速方案判成"算错"。
+
+    下限 = 普通列车（硬座）里程价
+    上限 = 高铁估算价与飞机估算价取大者
+    返回 {"km", "low_price", "high_price", "price"(高铁参考), "minutes"}
+    """
+    cities = {r["城市"].strip(): r for r in _read_csv("cities.csv")}
+    rates = {r["方式"].strip(): r for r in _read_csv("transport_rates.csv")}
+
+    for name in (origin, destination):
+        if name.strip() not in cities:
+            raise ValueError(f"没有城市「{name}」的坐标数据")
+
+    o, d = cities[origin.strip()], cities[destination.strip()]
+    straight = haversine(float(o["纬度"]), float(o["经度"]), float(d["纬度"]), float(d["经度"]))
+    km = straight * 1.2
+
+    def unit(name: str) -> tuple[float, float]:
+        row = rates.get(name)
+        if not row:
+            return 0.0, 0.0
+        return _num(row["单价元每公里"]), _num(row["固定费"])
+
+    hs_rate, hs_fixed = unit("高铁G")
+    slow_rate, slow_fixed = unit("普通列车")
+    plane_rate, plane_fixed = unit("飞机")
+
+    high_speed = round((hs_rate * km + hs_fixed) / 5) * 5
+    slow = round((slow_rate * km + slow_fixed) / 5) * 5
+    plane = round((plane_rate * km + plane_fixed) / 10) * 10
+
+    base = estimate_route(origin, destination)   # 复用其中的 routes.csv 校准
+
+    # 下限要放宽：线性「里程 × 单价」会高估真实的硬座票价
+    # （实测上海→杭州硬座 23.5 元，模型按 0.15 元/km 算出 30 元；
+    #   上海→北京硬座 152.5 元，模型算出 190 元）。
+    # verify_plan 的目的是抓「把单程当往返」这类 2 倍级错误，
+    # 不是做精确核算，所以宁可给宽一点的区间，避免把所有普速方案都判成算错。
+    low_price = min(slow * 0.6, base["price"] * 0.25)
+
+    return {
+        "km": km,
+        "low_price": low_price,
+        "high_price": max(base["price"], plane),
+        "price": base["price"],
+        "minutes": base["minutes"],
+    }
+
+
 # ---------------------------------------------------------------- 12306 实时票价
 #
 # 设计原则与 weather_tools 一致：联网失败绝不中断流程。
@@ -378,6 +432,214 @@ def default_train_date() -> str:
     取次日则始终能看到完整班次。
     """
     return (_date.today() + timedelta(days=1)).isoformat()
+
+
+# ---------------------------------------------------------------- 普速列车
+#
+# 车型判定必须用 train_class_name，不能看车次首字母。
+# 国铁调整过前缀，实测（上海→北京 55 趟 / 上海→杭州 356 趟）：
+#   N -> 快速      V -> 快速 + 普快      Z -> 快速      Y -> 快速
+#   C -> 高速 25 + 动车 18  ← 同一前缀跨两种车型
+#   G -> 高速 990 + 动车 2  ← G 字头里也有动车
+#   D -> 动车
+# 所以按首字母分类一定会错，接口给了 train_class_name 就直接用它。
+SLOW_CLASSES = ("普快", "快速", "特快")
+
+# 睡眠窗口：这段时间在车上度过，就应该睡卧铺而不是硬座
+NIGHT_START_MINUTE = 22 * 60      # 22:00
+NIGHT_END_MINUTE = 6 * 60         # 次日 06:00
+# 与睡眠窗口重叠达到这个时长才算「过夜车」
+OVERNIGHT_MIN_MINUTES = 180       # 3 小时
+
+MINUTES_PER_DAY = 24 * 60
+
+
+def _minutes_of(hhmm) -> int | None:
+    """把 "12:15" 转成从 0 点起的分钟数。格式不对返回 None。"""
+    text = str(hhmm or "").strip()
+    if ":" not in text:
+        return None
+    try:
+        hh, _, mm = text.partition(":")
+        return int(hh) * 60 + int(mm)
+    except ValueError:
+        return None
+
+
+def _night_overlap_minutes(start_hhmm, duration_min) -> int:
+    """这一趟车在 22:00–次日 06:00 的睡眠窗口里待了多久（分钟）。
+
+    为什么不用 day_difference（是否跨天）判断过夜：
+      广州→武汉 Z138 08:05-19:45 历时 11 小时 40 分但 day_difference=0，
+      是白天车，坐硬座完全正常；反过来 23:50 发的两小时车跨天了却不算过夜。
+    按「夜间重叠时长」判断才符合真实体感。
+    """
+    start = _minutes_of(start_hhmm)
+    if start is None or not duration_min:
+        return 0
+    end = start + int(duration_min)
+
+    total = 0
+    # 逐个夜晚累加重叠区间；起止各多算一天以覆盖跨夜情况
+    first_night = start // MINUTES_PER_DAY
+    last_night = end // MINUTES_PER_DAY + 1
+    for day in range(first_night - 1, last_night + 1):
+        night_begin = day * MINUTES_PER_DAY + NIGHT_START_MINUTE
+        night_finish = (day + 1) * MINUTES_PER_DAY + NIGHT_END_MINUTE
+        lo = max(start, night_begin)
+        hi = min(end, night_finish)
+        if hi > lo:
+            total += hi - lo
+    return total
+
+
+def _is_overnight(row: dict) -> tuple[bool, int]:
+    """判断一趟车是否要在车上过夜。返回 (是否过夜, 夜间重叠分钟)。"""
+    start = row.get("start_time")
+    duration = _lishi_to_minutes(row.get("lishi"))
+    if duration is None:
+        # 历时缺失时退回 day_difference 兜底，总比不判好
+        return str(row.get("day_difference") or "0").strip() not in ("", "0"), 0
+    overlap = _night_overlap_minutes(start, duration)
+    return overlap >= OVERNIGHT_MIN_MINUTES, overlap
+
+
+def _pick_slow_train(rows: list[dict]) -> dict:
+    """从普速车次里挑一个代表车次。
+
+    规则（对应需求「短途选硬座没关系，要在车上过夜的优先硬卧、不考虑硬座」）：
+      · 过夜车 -> 只能用硬卧计价，**不拿硬座价当代表**
+      · 非过夜车 -> 用硬座计价
+      · 然后在「有效价」里取最便宜的那个
+
+    注意：这条规则说的是「过夜时坐什么」，不是「优先选过夜车」。
+    实测广州→武汉既有白天车（硬座 136 元）也有过夜车（硬卧 248 元），
+    如果一律优先过夜车，就会把一个 136 元的白天方案藏起来误导用户。
+    所以这里按有效价排序，便宜的胜出；过夜车只在它自己需要时用硬卧计价。
+
+    返回：
+      ok        是否挑到
+      row       车次原始行
+      price     人均单价
+      seat      实际采用的座席（硬卧 / 硬座）
+      overnight 是否过夜
+      night_min 夜间重叠分钟
+      count     可用车次数
+      cheapest_overnight / cheapest_daytime  两侧最优，供说明里补充
+      reason    ok=False 时的原因
+    """
+    slow = [r for r in rows if str(r.get("train_class_name") or "").strip() in SLOW_CLASSES]
+    result = {"ok": False, "row": None, "price": 0.0, "seat": "",
+              "overnight": False, "night_min": 0, "count": len(slow), "reason": "",
+              "cheapest_overnight": None, "cheapest_daytime": None}
+
+    if not slow:
+        result["reason"] = "该线路没有普速车次"
+        return result
+
+    # 给每趟车算「有效价」：过夜必须用硬卧，白天用硬座
+    candidates = []
+    for r in slow:
+        prices = _parse_seat_prices(r)
+        is_night, night_min = _is_overnight(r)
+        if is_night:
+            seat, price = "硬卧", prices.get("硬卧")
+            # 过夜车没有硬卧报价时不参与比价（不能拿硬座顶硬卧）
+            if price is None:
+                continue
+        else:
+            seat, price = "硬座", prices.get("硬座")
+            if price is None:
+                # 白天车没有硬座报价时退用硬卧
+                seat, price = "硬卧", prices.get("硬卧")
+                if price is None:
+                    continue
+        candidates.append({"row": r, "seat": seat, "price": price,
+                           "overnight": is_night, "night_min": night_min})
+
+    if not candidates:
+        # 没有任何可用报价：如实报告，不用假数据顶上
+        prices_any = any(_parse_seat_prices(r).get("硬座") or _parse_seat_prices(r).get("硬卧")
+                         for r in slow)
+        result["reason"] = (
+            f"有 {len(slow)} 趟普速车，但都没有可用的硬座/硬卧报价"
+            if not prices_any else
+            f"有 {len(slow)} 趟普速车，但过夜车只有硬座价、白天车没有硬座价，无法给出合理方案"
+        )
+        return result
+
+    best = min(candidates, key=lambda x: x["price"])
+
+    # 两侧最优，供说明里补充对比（让用户知道还有别的选择）
+    nights = [c for c in candidates if c["overnight"]]
+    days = [c for c in candidates if not c["overnight"]]
+    if nights:
+        n = min(nights, key=lambda x: x["price"])
+        result["cheapest_overnight"] = {
+            "code": n["row"].get("station_train_code"),
+            "price": n["price"], "seat": n["seat"],
+            "start": n["row"].get("start_time"), "lishi": n["row"].get("lishi"),
+        }
+    if days:
+        d = min(days, key=lambda x: x["price"])
+        result["cheapest_daytime"] = {
+            "code": d["row"].get("station_train_code"),
+            "price": d["price"], "seat": d["seat"],
+            "start": d["row"].get("start_time"), "lishi": d["row"].get("lishi"),
+        }
+
+    result.update(ok=True, row=best["row"], price=best["price"], seat=best["seat"],
+                  overnight=best["overnight"], night_min=best["night_min"])
+    return result
+
+
+def _slow_summary(pick: dict, people: int) -> list[str]:
+    """把挑出的普速车次整理成给人看的几行（Markdown）。"""
+    if not pick.get("ok"):
+        return []
+
+    row = pick["row"]
+    lines: list[str] = [""]
+    overnight = pick["overnight"]
+    night_h = pick["night_min"] / 60
+
+    if overnight:
+        lines.append(
+            f"普速过夜车：{row.get('station_train_code')} "
+            f"{row.get('from_station_name')}→{row.get('to_station_name')} "
+            f"{row.get('start_time')} 发车，历时 {row.get('lishi')}，"
+            f"夜间在车上约 {night_h:.1f} 小时 → **优先硬卧**，{pick['price']:.0f} 元/人"
+        )
+    else:
+        lines.append(
+            f"普速日间车：{row.get('station_train_code')} "
+            f"{row.get('from_station_name')}→{row.get('to_station_name')} "
+            f"{row.get('start_time')} 发车，历时 {row.get('lishi')}，"
+            f"不过夜 → 硬座即可，{pick['price']:.0f} 元/人"
+        )
+
+    prices = _parse_seat_prices(row)
+    detail = "，".join(f"{k} {v:.0f} 元" for k, v in
+                       sorted(prices.items(), key=lambda kv: kv[1]))
+    if detail:
+        lines.append(f"该车次座席报价：{detail}")
+
+    # 另一类车（白天/过夜）的最优价，避免用户以为只有一种选择
+    other_key = "cheapest_daytime" if overnight else "cheapest_overnight"
+    other = pick.get(other_key)
+    if other:
+        label = "白天车" if overnight else "过夜车"
+        lines.append(
+            f"另有{label}可选：{other['code']} {other['start']} 发车，"
+            f"历时 {other['lishi']}，{other['seat']} {other['price']:.0f} 元/人"
+        )
+
+    if pick.get("reason"):
+        lines.append(f"提示：{pick['reason']}")
+    lines.append(
+        f"共 {pick['count']} 趟普速可选；过夜车一律按硬卧报价，不算硬座"
+    )
+    return lines
 
 
 def _rail_query(
@@ -730,10 +992,11 @@ class SearchSpots(Tool):
 class CompareTransport(Tool):
     name = "compare_transport"
     description = (
-        "比较从出发城市到目的地城市的多种交通方式（高铁/飞机/自驾/大巴），"
+        "比较从出发城市到目的地城市的多种交通方式（高铁/普速火车/飞机/自驾），"
         "给出票价、里程、门到门耗时和推荐。"
-        "高铁票价优先查 12306 实时数据（需给 start_date，默认查明天），"
-        "查不到时自动回退为估算；飞机/自驾/大巴为参考估算，非实时。"
+        "高铁与普速火车票价优先查 12306 实时数据（需给 start_date，默认查明天），"
+        "其中普速火车过夜车按硬卧计价、短途按硬座计价；"
+        "查不到时自动回退为估算；飞机/自驾为参考估算，非实时。"
     )
     parameters = {
         "type": "object",
@@ -750,7 +1013,11 @@ class CompareTransport(Tool):
             },
             "seat": {
                 "type": "string",
-                "description": "高铁座席：二等座（默认）/ 一等座 / 商务座 / 硬卧 / 软卧 / 硬座",
+                "description": (
+                    "只影响**高铁**那一路的座席：二等座（默认）/ 一等座 / 商务座。"
+                    "普速火车的座席由工具按是否过夜自动决定（过夜=硬卧、短途=硬座），"
+                    "这里传硬卧/硬座不会改变普速那一路。"
+                ),
             },
         },
         "required": ["origin", "destination"],
@@ -821,6 +1088,48 @@ class CompareTransport(Tool):
             "来源": g_source,
         })
 
+        # 普速火车：过夜车按硬卧、短途按硬座（数据同样来自上面那次 12306 查询）
+        slow_pick = _pick_slow_train(rail["rows"]) if rail["ok"] else {"ok": False, "reason": ""}
+        if slow_pick.get("ok"):
+            s_row = slow_pick["row"]
+            s_minutes = _lishi_to_minutes(s_row.get("lishi")) or km / 90 * 60
+            if slow_pick["overnight"]:
+                s_note = (
+                    f"过夜车（夜间约 {slow_pick['night_min'] / 60:.1f} 小时），"
+                    f"按硬卧计价；硬座 {_parse_seat_prices(s_row).get('硬座', 0):.0f} 元但不建议"
+                    if _parse_seat_prices(s_row).get("硬座") else
+                    f"过夜车（夜间约 {slow_pick['night_min'] / 60:.1f} 小时），按硬卧计价"
+                )
+            else:
+                s_note = (
+                    f"不跨夜，硬座即可；历时 {s_row.get('lishi')}，比高铁慢但便宜"
+                )
+            options.append({
+                "方式": "普速火车",
+                "时长": s_minutes,
+                "门到门": s_minutes + 60,     # 与高铁同口径
+                "人均": slow_pick["price"],
+                "总价": slow_pick["price"] * people,
+                "说明": s_note,
+                "来源": "12306 实时",
+                "_slow": slow_pick,           # 供明细段渲染，不进表格
+            })
+        else:
+            # 该线路没有普速车 / 查询失败：用里程估算兜底，来源如实标注
+            s_rate, s_fixed = rate("普通列车")
+            s_price = round((s_rate * km + s_fixed) / 5) * 5
+            reason = slow_pick.get("reason") or "未取得 12306 数据"
+            options.append({
+                "方式": "普速火车",
+                "时长": km / 90 * 60,
+                "门到门": km / 90 * 60 + 60,
+                "人均": s_price,
+                "总价": s_price * people,
+                "说明": f"{reason}；以下为里程估算",
+                "来源": "估算",
+                "_slow": None,
+            })
+
         # 飞机：维持估算，明确标注非实时
         a_rate, a_fixed = rate("飞机")
         a_price, a_minutes = calibrated.get("飞机", (round((a_rate * km + a_fixed) / 10) * 10, 90 + km / 12))
@@ -848,19 +1157,6 @@ class CompareTransport(Tool):
             "来源": "估算",
         })
 
-        # 大巴
-        b_rate, b_fixed = rate("大巴")
-        b_price = round((b_rate * km + b_fixed) / 5) * 5
-        options.append({
-            "方式": "大巴",
-            "时长": km / 70 * 60,
-            "门到门": km / 70 * 60 + 40,
-            "人均": b_price,
-            "总价": b_price * people,
-            "说明": "便宜但舒适度差",
-            "来源": "估算",
-        })
-
         lines = [f"{origin} → {destination}（{people} 人）"]
         if used_default_date:
             lines.append(
@@ -882,6 +1178,12 @@ class CompareTransport(Tool):
             lines.append("")
             lines.append(f"高铁票价：{rail['reason']}")
 
+        # 普速明细：过夜/硬卧的判定依据要让人看得见
+        slow_op = next((o for o in options if o["方式"] == "普速火车"), None)
+        if slow_op and slow_op.get("_slow"):
+            lines.append("")
+            lines.extend(_slow_summary(slow_op["_slow"], people))
+
         lines.append("")
         lines.append("| 方式 | 门到门 | 人均单程 | 往返合计 | 数据来源 | 说明 |")
         lines.append("| --- | --- | --- | --- | --- | --- |")
@@ -893,11 +1195,27 @@ class CompareTransport(Tool):
             )
         lines.append("")
         lines.append("注：「往返合计」= 人均单程 × 人数 × 2；调用 estimate_budget 时 transport 参数请传往返合计。")
+        lines.append(
+            "注：普速火车过夜车一律按**硬卧**计价，不用硬座；"
+            "短途不跨夜才用硬座。票价只表示价格，不代表有票，购票前请自行确认余票。"
+        )
 
-        # 推荐逻辑：短途优先高铁，长途优先飞机，人多且中等距离考虑自驾
-        best = min(options[:2], key=lambda o: o["总价"] + o["门到门"] * 1.5)
-        if people >= 3 and km < 600:
-            best = options[2]
+        # 推荐逻辑：按方式名取，避免 options 下标随增删错位
+        def by_mode(name: str):
+            return next((o for o in options if o["方式"] == name), None)
+
+        high_speed, slow_rail = by_mode("高铁"), by_mode("普速火车")
+        plane, drive = by_mode("飞机"), by_mode("自驾")
+
+        # 只在「轨道类」里比：人少看总成本，人多且中等距离考虑自驾
+        rail_pool = [o for o in (high_speed, slow_rail) if o]
+        best = min(rail_pool, key=lambda o: o["总价"] + o["门到门"] * 1.5) if rail_pool else options[0]
+        if people >= 3 and km < 600 and drive:
+            best = drive
+        # 极长途且普速明显不划算时，飞机更合理
+        if km > 1200 and plane and plane["总价"] < best["总价"]:
+            best = plane
+
         lines.append("")
         lines.append(
             f"推荐：{best['方式']}（门到门约 {best['门到门'] / 60:.1f} 小时，"
@@ -905,8 +1223,9 @@ class CompareTransport(Tool):
         )
         if rail["ok"]:
             lines.append(
-                f"票价口径：高铁为 12306 实时查询（{train_date}，{rail['seat']}）；"
-                f"飞机/自驾/大巴为估算值，非实时，实际以购票平台为准。"
+                f"票价口径：高铁与普速火车为 12306 实时查询（{train_date}"
+                + (f"，高铁取 {rail['seat']}" if rail.get("seat") else "")
+                + "）；飞机/自驾为估算值，非实时，实际以购票平台为准。"
             )
         else:
             lines.append("票价口径：全部为参考估算（里程×单价，部分线路用真实参考价校准），实际以购票平台为准。")
