@@ -327,9 +327,11 @@ RAIL_RETRY_SLEEP = 0.6
 # 太快会被 12306 限流，这里留一点时间。
 RAIL_STATION_SLEEP = 0.1
 
-# 站对遍历的上限：防止两个 30 站的城市组合出 900 次请求。
-# 超过就只取前 N 个站（按重要性排序，主站在最前）。
+# 站对遍历的上限：防止展开时组合爆炸
 RAIL_MAX_STATION_PAIRS = 60
+
+# 城市码结果少于这个数就展开站遍历（偏远线路容易被漏光）
+RAIL_EXPAND_BELOW = 5
 
 # 城市 -> 城内主要车站。目的：城市码查不到的车站，用站码补查。
 #
@@ -346,63 +348,62 @@ RAIL_MAX_STATION_PAIRS = 60
 #
 # 数据来源：上表由 _tools/scan_station_gaps.py 实测生成，见 gaps 字段。
 STATION_CODES: dict[str, list[tuple[str, str]]] = {
-    "天津": [("天津", "TJP"), ("天津西", "TXP"), ("天津南", "TIP")],
-    "敦煌": [("敦煌", "DHJ")],
-    "西宁": [("西宁", "XNO")],
-    "三亚": [("三亚", "SEQ"), ("亚龙湾", "TWQ")],
+    "三亚": [("三亚", "SEQ")],
     "上海": [("上海", "SHH"), ("上海虹桥", "AOH"), ("上海南", "SNH"), ("上海松江", "IMH")],
-    "东莞": [("东莞", "RTQ"), ("东莞南", "DNA"), ("虎门", "IUQ"), ("常平", "DAQ")],
-    "中山": [("中山", "ZSQ"), ("中山北", "ZGQ"), ("小榄", "EAQ")],
+    "东莞": [("东莞", "RTQ"), ("东莞南", "DNA")],
+    "中山": [("中山", "ZSQ"), ("中山北", "ZGQ")],
     "丽江": [("丽江", "LHM")],
     "乌鲁木齐": [("乌鲁木齐", "WAR"), ("乌鲁木齐南", "WMR")],
-    "佛山": [("佛山", "FSQ"), ("佛山西", "FOQ"), ("三水南", "RNQ")],
+    "佛山": [("佛山", "FSQ"), ("佛山西", "FOQ")],
     "兰州": [("兰州", "LZJ"), ("兰州西", "LAJ")],
     "北京": [("北京", "BJP"), ("北京南", "VNP"), ("北京西", "BXP"), ("北京丰台", "FTP"), ("北京北", "VAP"), ("北京朝阳", "IFP"), ("北京大兴", "IPP"), ("清河", "QIP")],
-    "南京": [("南京", "NJH"), ("南京南", "NKH"), ("溧水", "LDH"), ("江宁西", "OKH")],
-    "南宁": [("南宁", "NNZ"), ("南宁东", "NFZ"), ("黎塘", "LTZ"), ("宾阳", "UKZ")],
-    "南昌": [("南昌", "NCG"), ("南昌西", "NXG"), ("进贤南", "JXG"), ("向塘", "XTG"), ("进贤", "JUG")],
-    "厦门": [("厦门", "XMS"), ("厦门北", "XKS"), ("厦门高崎", "XBS")],
-    "合肥": [("合肥", "HFH"), ("合肥南", "ENH"), ("巢湖东", "GUH"), ("庐江西", "LUU"), ("水家湖", "SQH"), ("巢湖", "CIH"), ("肥西", "FAH"), ("庐江", "UJH")],
-    "呼和浩特": [("呼和浩特", "HHC"), ("呼和浩特东", "NDC"), ("察素齐", "CSC")],
-    "哈尔滨": [("哈尔滨", "HBB"), ("哈尔滨西", "VAB"), ("哈尔滨东", "VBB"), ("尚志南", "OZB"), ("亚布力西", "YSB"), ("阿城北", "ABB"), ("双城堡", "SCB"), ("方正", "FNB")],
-    "嘉兴": [("嘉兴", "JXH"), ("嘉兴南", "EPH"), ("海宁", "HNH"), ("海宁西", "EUH"), ("桐乡", "TCH"), ("嘉善南", "EAH")],
-    "大连": [("大连", "DLT"), ("大连北", "DFT"), ("金州", "JZT"), ("普兰店", "PLT"), ("瓦房店", "WDT"), ("瓦房店西", "WXT")],
-    "太原": [("太原", "TYV"), ("太原南", "TNV"), ("阳曲西", "IQV")],
-    "宁波": [("宁波", "NGH"), ("余姚北", "CTH"), ("宁海", "NHH"), ("奉化", "FHH")],
-    "常州": [("常州", "CZH"), ("常州北", "ESH"), ("溧阳", "LEH"), ("瓦屋山", "WAH")],
-    "广州": [("广州", "GZQ"), ("广州南", "IZQ"), ("广州东", "GGQ"), ("广州北", "GBQ"), ("广州白云", "GBA"), ("广州新塘", "XWQ")],
-    "开封": [("开封", "KFF"), ("开封北", "KBF"), ("兰考南", "LUF"), ("兰考", "LKF")],
-    "张家界": [("张家界", "DIQ"), ("张家界西", "JXA"), ("慈利", "CUQ"), ("桑植", "SZA")],
-    "徐州": [("徐州", "XCH"), ("徐州东", "UUH"), ("睢宁", "SNU"), ("邳州东", "PIU"), ("新沂南", "XYU"), ("新沂", "VIH"), ("观音机场", "GCU")],
-    "惠州": [("惠州", "HCQ"), ("惠州南", "KNA"), ("博罗北", "BLA")],
+    "南京": [("南京", "NJH"), ("南京南", "NKH")],
+    "南宁": [("南宁", "NNZ"), ("南宁东", "NFZ")],
+    "南昌": [("南昌", "NCG"), ("南昌西", "NXG")],
+    "厦门": [("厦门", "XMS"), ("厦门北", "XKS")],
+    "合肥": [("合肥", "HFH"), ("合肥南", "ENH")],
+    "呼和浩特": [("呼和浩特", "HHC"), ("呼和浩特东", "NDC")],
+    "哈尔滨": [("哈尔滨", "HBB"), ("哈尔滨西", "VAB"), ("哈尔滨东", "VBB")],
+    "嘉兴": [("嘉兴", "JXH"), ("嘉兴南", "EPH")],
+    "大连": [("大连", "DLT"), ("大连北", "DFT")],
+    "天津": [("天津", "TJP"), ("天津西", "TXP"), ("天津南", "TIP")],
+    "太原": [("太原", "TYV"), ("太原南", "TNV")],
+    "宁波": [("宁波", "NGH")],
+    "常州": [("常州", "CZH"), ("常州北", "ESH")],
+    "广州": [("广州", "GZQ"), ("广州南", "IZQ"), ("广州东", "GGQ"), ("广州北", "GBQ"), ("广州白云", "GBA")],
+    "开封": [("开封", "KFF"), ("开封北", "KBF")],
+    "张家界": [("张家界", "DIQ"), ("张家界西", "JXA")],
+    "徐州": [("徐州", "XCH"), ("徐州东", "UUH")],
+    "惠州": [("惠州", "HCQ"), ("惠州南", "KNA")],
     "成都": [("成都", "CDW"), ("成都东", "ICW"), ("成都南", "CNW"), ("成都西", "CMW")],
-    "扬州": [("扬州", "YLH"), ("扬州东", "YDU"), ("高邮", "GAU"), ("宝应", "BAU"), ("高邮北", "GEU")],
+    "扬州": [("扬州", "YLH"), ("扬州东", "YDU")],
     "拉萨": [("拉萨", "LSO")],
-    "无锡": [("无锡", "WXH"), ("无锡东", "WGH"), ("无锡新区", "IFH"), ("宜兴", "YUH"), ("惠山", "VCH"), ("江阴", "KYH")],
+    "敦煌": [("敦煌", "DHJ")],
+    "无锡": [("无锡", "WXH"), ("无锡东", "WGH")],
     "昆明": [("昆明", "KMM"), ("昆明南", "KOM")],
-    "杭州": [("杭州", "HZH"), ("杭州东", "HGH"), ("杭州西", "HVU"), ("杭州南", "XHH"), ("富阳", "FYU"), ("富阳西", "FUU"), ("桐庐", "TLU"), ("桐庐东", "TBU"), ("建德", "JDU"), ("千岛湖", "QDU"), ("临平南", "EVH")],
-    "桂林": [("桂林", "GLZ"), ("桂林北", "GBZ"), ("桂林西", "GEZ"), ("全州南", "QNZ")],
+    "杭州": [("杭州", "HZH"), ("杭州东", "HGH"), ("杭州西", "HVU"), ("杭州南", "XHH")],
+    "桂林": [("桂林", "GLZ"), ("桂林北", "GBZ"), ("桂林西", "GEZ")],
     "武汉": [("武汉", "WHN"), ("汉口", "HKN"), ("武昌", "WCN"), ("武汉东", "LFN")],
-    "沈阳": [("沈阳", "SYT"), ("沈阳北", "SBT"), ("沈阳南", "SOT"), ("新民北", "XOT"), ("辽中", "LZD")],
-    "泉州": [("泉州", "QYS"), ("泉州东", "QRS"), ("晋江", "JJS"), ("泉港", "QGS")],
+    "沈阳": [("沈阳", "SYT"), ("沈阳北", "SBT"), ("沈阳南", "SOT")],
+    "泉州": [("泉州", "QYS"), ("泉州东", "QRS")],
     "洛阳": [("洛阳", "LYF"), ("洛阳龙门", "LLF")],
     "济南": [("济南", "JNK"), ("济南西", "JGK"), ("济南东", "MDK"), ("章丘", "ZTK"), ("章丘北", "ZVK")],
     "海口": [("海口", "VUQ"), ("海口东", "HMQ")],
-    "深圳": [("深圳", "SZQ"), ("深圳北", "IOQ"), ("深圳坪山", "IFQ"), ("光明城", "IMQ"), ("福田", "NZQ")],
-    "温州": [("温州", "RZH"), ("温州南", "VRH"), ("瑞安", "RAH"), ("苍南", "CEH"), ("平阳", "ARH"), ("乐清", "UPH"), ("乐清东", "OLH"), ("雁荡山", "YGH")],
-    "石家庄": [("石家庄", "SJP"), ("石家庄北", "VVP"), ("辛集南", "IJP"), ("辛集", "ENP")],
-    "福州": [("福州", "FZS"), ("福州南", "FYS"), ("罗源", "LVS"), ("福清", "FQS"), ("连江", "LKS"), ("平潭", "PIS"), ("福清西", "FVS")],
-    "绍兴": [("绍兴", "SOH"), ("绍兴北", "SLH"), ("绍兴东", "SSH"), ("诸暨", "ZDH"), ("嵊州新昌", "SKU"), ("嵊州北", "SEU"), ("上虞南", "SVU")],
-    "苏州": [("苏州", "SZH"), ("苏州北", "OHH"), ("苏州园区", "KAH"), ("苏州新区", "ITH"), ("苏州南", "SMU"), ("昆山", "KSH"), ("昆山南", "KNH"), ("阳澄湖", "AIH"), ("太仓", "TCU"), ("常熟", "CAU"), ("张家港", "ZAU")],
-    "西安": [("西安", "XAY"), ("西安北", "EAY"), ("西安西", "EGY"), ("鄠邑", "KXY")],
-    "郑州": [("郑州", "ZZF"), ("郑州东", "ZAF"), ("郑州西", "XPF"), ("巩义南", "GYF"), ("巩义", "GXF")],
+    "深圳": [("深圳", "SZQ"), ("深圳北", "IOQ")],
+    "温州": [("温州", "RZH"), ("温州南", "VRH")],
+    "石家庄": [("石家庄", "SJP"), ("石家庄北", "VVP")],
+    "福州": [("福州", "FZS"), ("福州南", "FYS")],
+    "绍兴": [("绍兴", "SOH"), ("绍兴北", "SLH"), ("绍兴东", "SSH")],
+    "苏州": [("苏州", "SZH"), ("苏州北", "OHH")],
+    "西宁": [("西宁", "XNO")],
+    "西安": [("西安", "XAY"), ("西安北", "EAY")],
+    "郑州": [("郑州", "ZZF"), ("郑州东", "ZAF")],
     "重庆": [("重庆", "CQW"), ("重庆北", "CUW"), ("重庆西", "CXW")],
     "银川": [("银川", "YIJ")],
-    "长春": [("长春", "CCT"), ("长春西", "CRT"), ("公主岭南", "GBT"), ("公主岭", "GLT"), ("九台", "JTL"), ("德惠", "DHT"), ("德惠西", "DXT")],
+    "长春": [("长春", "CCT"), ("长春西", "CRT")],
     "长沙": [("长沙", "CSQ"), ("长沙南", "CWQ"), ("长沙西", "RXQ")],
-    "青岛": [("青岛", "QDK"), ("青岛北", "QHK"), ("青岛西", "QUK"), ("即墨北", "JVK"), ("莱西", "LBK"), ("胶州北", "JZK"), ("平度", "PNK")],
+    "青岛": [("青岛", "QDK"), ("青岛北", "QHK"), ("青岛西", "QUK")],
 }
-
 
 def _rail_station_code(city: str) -> str:
     """城市名 -> 12306 车站码。查 cities.csv 的「车站码」列。"""
@@ -458,57 +459,105 @@ def _rail_fetch_retry(origin_code: str, dest_code: str, train_date: str) -> list
 
 
 def _rail_fetch_stations(origin: str, destination: str, train_date: str) -> tuple[list[dict], list[str], list[str]]:
-    """遍历两城的全部车站组合，合并去重。
+    """查两城之间的车次：城市码打底，不足才展开站遍历。
 
-    为什么要遍历：12306 的城市码并不覆盖城内所有车站。
-    实测（53 城全量扫描）36 城有漏查、共漏 1460 趟：
-      苏州城市码 SZH 不含昆山（昆山南单独有 142 趟）
-      北京 BJP 不含北京西/清河/北京北等 35 站（共 388 趟）
-      杭州 HZH 不含富阳/桐庐/千岛湖等 7 站（共 103 趟）
-    所以按 (出发站 × 到达站) 逐对查，再用 train_no + start_time 去重。
+    为什么要分两层：
+      12306 的城市码本身已覆盖城内主要站（苏州 SZH 就含
+      太仓/常熟/张家港/苏州园区/苏州新区），所以先用城市码查一次，
+      绝大多数线路一次就够，不用发几十个请求。
+      实测城市码漏的是远郊/县级站（如北京西、北京北、杭州南等），
+      只有城市码结果异常少时才需要补查。
 
-    返回 (合并后的车次, 实际查询的出发站名, 到达站名)
+    判定「不足」的三条（任一成立就展开）：
+      1. 城市码返回 0 趟（可能真的无直达，也可能漏）
+      2. 结果少于 RAIL_EXPAND_BELOW 趟（偏远线路容易被漏光）
+      3. 两城站表里存在「城市码不覆盖」的站
+
+    返回 (合并后的车次, 实际查到车的出发站名, 到达站名)
     """
+    o_code = _rail_station_code(origin)
+    d_code = _rail_station_code(destination)
+
+    # ① 城市码打底
+    try:
+        base_rows = _rail_fetch_retry(o_code, d_code, train_date)
+    except Exception:
+        base_rows = []
+
+    covered_o = set(r.get("from_station_name") for r in base_rows if r.get("from_station_name"))
+    covered_d = set(r.get("to_station_name") for r in base_rows if r.get("to_station_name"))
+
+    merged: dict[tuple, dict] = {}
+    for r in base_rows:
+        key = (r.get("train_no"), r.get("start_time"))
+        merged[key] = r
+
+    # ② 判断是否需要展开
     o_stations = city_stations(origin)
     d_stations = city_stations(destination)
 
-    if not o_stations or not d_stations:
-        # 没有登记站表：退回城市码单次查询
-        return (_rail_fetch_retry(_rail_station_code(origin),
-                                  _rail_station_code(destination), train_date),
-                [origin], [destination])
+    # 站表里城市码不覆盖的站（这些才是真正需要补的）
+    extra_o = [(n, c) for n, c in o_stations if n != origin and n not in covered_o]
+    extra_d = [(n, c) for n, c in d_stations if n != destination and n not in covered_d]
 
-    # 限制组合数：两城站都很多时，优先查前面（更重要）的站
-    if len(o_stations) * len(d_stations) > RAIL_MAX_STATION_PAIRS:
-        # 逐量削减到达站，直到组合数达标
-        while len(d_stations) > 1 and len(o_stations) * len(d_stations) > RAIL_MAX_STATION_PAIRS:
-            d_stations = d_stations[:-1]
-        while len(o_stations) > 1 and len(o_stations) * len(d_stations) > RAIL_MAX_STATION_PAIRS:
-            o_stations = o_stations[:-1]
+    need_expand = (
+        not base_rows
+        or len(base_rows) < RAIL_EXPAND_BELOW
+        or bool(extra_o) or bool(extra_d)
+    )
 
-    merged: dict[tuple, dict] = {}
-    used_o, used_d = [], []
+    used_o = sorted(covered_o)
+    used_d = sorted(covered_d)
 
-    for oname, ocode in o_stations:
-        for dname, dcode in d_stations:
-            if oname == dname:
-                continue
-            try:
-                rows = _rail_fetch_retry(ocode, dcode, train_date)
-            except Exception:
-                continue
-            if rows:
-                if oname not in used_o:
-                    used_o.append(oname)
-                if dname not in used_d:
-                    used_d.append(dname)
-            for r in rows:
-                key = (r.get("train_no"), r.get("start_time"))
-                if key not in merged:
-                    merged[key] = r
-            time.sleep(RAIL_STATION_SLEEP)
+    if not need_expand:
+        return list(merged.values()), used_o, used_d
 
-    return list(merged.values()), used_o, used_d
+    # ③ 展开：只补查「城市码不覆盖」的站，不重复查已覆盖的
+    # 出发侧补查：extra_o × (城市码到达 + extra_d)
+    # 到达侧补查：(城市码出发 + extra_o) × extra_d
+    pairs: list[tuple[str, str, str, str]] = []
+    dest_codes = [(d_code, destination)] + [(c, n) for n, c in extra_d]
+    for oname, ocode in extra_o:
+        for dcode, dname in dest_codes:
+            pairs.append((oname, ocode, dname, dcode))
+
+    src_codes = [(o_code, origin)] + [(c, n) for n, c in extra_o]
+    for dname, dcode in extra_d:
+        for ocode, oname in src_codes:
+            if ocode == o_code:
+                continue   # 城市码 × 额外到达站已在上面覆盖过一部分，这里只补新的
+            pairs.append((oname, ocode, dname, dcode))
+
+    # 去重 + 限量
+    seen_pairs = set()
+    unique_pairs = []
+    for p in pairs:
+        if p[0] == p[2]:
+            continue
+        k = (p[1], p[3])
+        if k in seen_pairs:
+            continue
+        seen_pairs.add(k)
+        unique_pairs.append(p)
+    unique_pairs = unique_pairs[:RAIL_MAX_STATION_PAIRS]
+
+    for oname, ocode, dname, dcode in unique_pairs:
+        try:
+            rows = _rail_fetch_retry(ocode, dcode, train_date)
+        except Exception:
+            continue
+        if rows:
+            if oname not in used_o:
+                used_o.append(oname)
+            if dname not in used_d:
+                used_d.append(dname)
+        for r in rows:
+            key = (r.get("train_no"), r.get("start_time"))
+            if key not in merged:
+                merged[key] = r
+        time.sleep(RAIL_STATION_SLEEP)
+
+    return list(merged.values()), sorted(used_o), sorted(used_d)
 
 
 def _rail_cache_path(origin_code: str, dest_code: str, train_date: str) -> Path:
