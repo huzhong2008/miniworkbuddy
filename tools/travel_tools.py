@@ -690,7 +690,13 @@ def _rail_query(
     cached = _rail_read_cache(cache)
     if cached:
         rows = cached.get("rows") or []
-        result.update(ok=True, rows=rows, note="使用 6 小时内缓存")
+        # 注意：缓存里可能是空列表（上次查到 0 车次）。那种情况不能标 ok=True，
+        # 否则下游会把「无直达」当成「有数据」，中转方案也永远触发不到。
+        if rows:
+            result.update(ok=True, rows=rows, note="使用 6 小时内缓存")
+        else:
+            result["reason"] = f"12306 查询 {want} 没有返回车次，已改用估算"
+            return result
     else:
         try:
             rows = _rail_fetch(origin_code, dest_code, want.isoformat())
@@ -993,6 +999,143 @@ class SearchSpots(Tool):
         return "\n".join(lines)
 
 
+# ---------------------------------------------------------------- 中转方案
+#
+# 52 城两两 2652 条线路里，实测有 775 条没有直达车（29.2%）。
+# data/transit_hubs.csv 已经为这 775 条逐个安排好中转站（0 条无解），
+# 规则来自用户指定：丽江经昆明、敦煌/乌鲁木齐/拉萨经兰州或西安、
+# 三亚/海口经广州（广西云南先试柳州桂林）、大连经沈阳、
+# 张家界经长沙、中山/佛山经广州；多种走法取「硬座票价和」最低。
+#
+# 这里只负责查表 + 算门到门，不在运行时重新比价（那样每条线路要查十几次 12306）。
+
+TRANSIT_CSV = "transit_hubs.csv"
+
+# 换乘等待：同城同站换乘留 45 分钟，跨站/不确定留 90 分钟。
+# 取值理由：普速车一晚几小时很正常，留太紧赶不上。
+TRANSIT_SAME_STATION_MIN = 45
+TRANSIT_CROSS_STATION_MIN = 90
+
+
+def _load_transit_map() -> dict[str, dict]:
+    """读中转表：{(出发,到达): {...}}。表不存在就返回空（功能自动降级）。"""
+    table: dict[str, dict] = {}
+    try:
+        rows = _read_csv(TRANSIT_CSV)
+    except Exception:
+        return table
+    for r in rows:
+        a = (r.get("出发") or "").strip()
+        b = (r.get("到达") or "").strip()
+        if not a or not b:
+            continue
+        table[f"{a}|{b}"] = {
+            "hub": (r.get("中转") or "").strip(),
+            "path": (r.get("路径") or "").strip(),
+            "price": _num(r.get("硬座和"), None),
+            "seats": (r.get("各程座席") or "").strip(),
+            "prices": (r.get("各程票价") or "").strip(),
+            "legs": _num(r.get("中转段数"), 1),
+            "note": (r.get("说明") or "").strip(),
+        }
+    return table
+
+
+def lookup_transit(origin: str, destination: str) -> dict | None:
+    """查这两城之间的中转方案。没有就返回 None。"""
+    table = _load_transit_map()
+    return table.get(f"{str(origin).strip()}|{str(destination).strip()}")
+
+
+def _transit_legs(plan: dict) -> list[str]:
+    """把 路径 拆成城市列表，如 '三亚→广州→中山' -> ['三亚','广州','中山']。"""
+    path = plan.get("path") or ""
+    if "→" in path:
+        return [x.strip() for x in path.split("→") if x.strip()]
+    hub = plan.get("hub") or ""
+    return []
+
+
+def _leg_km(cities: dict[str, dict], a: str, b: str) -> float | None:
+    """两城之间的估算里程（直线 × 绕行系数）。缺坐标返回 None。"""
+    ca, cb = cities.get(a), cities.get(b)
+    if not ca or not cb:
+        return None
+    try:
+        straight = haversine(float(ca["纬度"]), float(ca["经度"]),
+                             float(cb["纬度"]), float(cb["经度"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+    return straight * 1.2
+
+
+def transit_minutes(cities: dict[str, dict], legs: list[str],
+                    n_hops: int) -> float | None:
+    """中转方案的总乘车时长（分钟）。
+
+    按「每段各自里程 / 速度」累加，比用总里程折算准：
+    乌鲁木齐→徐州→宁波 总里程 4065 km，但两段速度不同
+    （长途普速偏慢、华东段高铁快），分开算更接近实际。
+
+    换乘等待：1 次中转留 45 分钟，2 次各留 45 分钟。
+    """
+    if len(legs) < 2:
+        return None
+    total = 0.0
+    for i in range(len(legs) - 1):
+        km = _leg_km(cities, legs[i], legs[i + 1])
+        if km is None:
+            return None
+        # 长距离段按普速平均 95km/h，短途按 130km/h（含高铁段）
+        speed = 95 if km > 800 else 130
+        total += km / speed * 60
+    total += TRANSIT_SAME_STATION_MIN * max(n_hops, 1)
+    return total
+
+
+def transit_summary(plan: dict, origin: str, destination: str, people: int) -> list[str]:
+    """把中转方案整理成给人看的几行（Markdown）。
+
+    超过一段中转（三段车）时，按用户要求追加「不推荐火车出行」。
+    """
+    legs = _transit_legs(plan)
+    if len(legs) < 3:
+        return []
+
+    lines: list[str] = []
+    price = plan.get("price")
+    seats = plan.get("seats") or ""
+    prices = plan.get("prices") or ""
+    n_hops = len(legs) - 2
+
+    lines.append("")
+    lines.append(f"**该线路没有直达车**，需经 {plan['hub']} 中转：")
+    lines.append(f"  {' → '.join(legs)}")
+
+    if prices:
+        seat_text = "、".join(
+            f"{p} 元（{s}）" for p, s in zip(prices.split("+"), seats.split("+"))
+        )
+        lines.append(f"  各程票价：{seat_text}")
+    if price is not None:
+        lines.append(f"  合计约 {price:.0f} 元/人，{people} 人单程约 {price * people:.0f} 元")
+
+    if n_hops >= 2:
+        lines.append(
+            f"  **⚠ 需要 {n_hops} 次中转（共 {len(legs) - 1} 段车），"
+            f"耗时长且换乘风险高 —— 不推荐火车出行，建议优先考虑飞机。**"
+        )
+    else:
+        lines.append(
+            f"  换乘时间请自行预留（同站建议 {TRANSIT_SAME_STATION_MIN} 分钟以上，"
+            f"跨站建议 {TRANSIT_CROSS_STATION_MIN} 分钟以上）"
+        )
+
+    if plan.get("note"):
+        lines.append(f"  说明：{plan['note']}")
+    return lines
+
+
 # ---------------------------------------------------------------- compare_transport
 
 class CompareTransport(Tool):
@@ -1084,6 +1227,28 @@ class CompareTransport(Tool):
                 g_note = (
                     f"该座席当日最低价（{rail['seat']}，{kind} {pick['count']} 趟）"
                 )
+
+        # ── 无直达车时改用中转方案 ────────────────────────────────
+        # 判断依据：12306 明确查到了「0 车次」（rail.ok=True 且 rows 为空时不会走到这里，
+        # 那种情况 rail.ok 会是 False 并带 reason）。
+        # 这里单独再查一次中转表，命中就用中转的价格覆盖高铁/普速两行。
+        transit = None
+        if not rail["ok"] and "没有返回车次" in (rail.get("reason") or ""):
+            transit = lookup_transit(origin, destination)
+            if transit:
+                t_price = transit.get("price")
+                t_legs = _transit_legs(transit)
+                n_hops = max(1, len(t_legs) - 2)
+                # 总耗时按每段各自里程算；坐标缺失时退回总里程折算
+                t_minutes = transit_minutes(cities, t_legs, n_hops)
+                if t_minutes is None:
+                    t_minutes = km / 110 * 60 + TRANSIT_SAME_STATION_MIN * n_hops
+                if t_price is not None:
+                    g_price = t_price
+                g_minutes = t_minutes
+                g_source = "中转方案"
+                g_note = f"无直达，经 {transit['hub']} 中转（{n_hops} 次换乘）"
+
         options.append({
             "方式": "高铁",
             "时长": g_minutes,
@@ -1125,14 +1290,30 @@ class CompareTransport(Tool):
             s_rate, s_fixed = rate("普通列车")
             s_price = round((s_rate * km + s_fixed) / 5) * 5
             reason = slow_pick.get("reason") or "未取得 12306 数据"
+            s_note = f"{reason}；以下为里程估算"
+            s_source = "估算"
+            # 无直达：普速行按总里程/90 折算，比高铁行的分段算法更快，
+            # 会出现「普速比高铁还快」的矛盾。统一改用与高铁行相同的分段时长。
+            s_minutes = km / 90 * 60
+            if transit:
+                t_price = transit.get("price")
+                if t_price is not None:
+                    s_price = t_price
+                s_source = "中转方案"
+                s_note = f"无直达，经 {transit['hub']} 中转（同高铁行的中转方案）"
+                t_legs = _transit_legs(transit)
+                t_n_hops = max(1, len(t_legs) - 2)
+                priced_min = transit_minutes(cities, t_legs, t_n_hops)
+                if priced_min is not None:
+                    s_minutes = priced_min
             options.append({
                 "方式": "普速火车",
-                "时长": km / 90 * 60,
-                "门到门": km / 90 * 60 + 60,
+                "时长": s_minutes,
+                "门到门": s_minutes + 60,
                 "人均": s_price,
                 "总价": s_price * people,
-                "说明": f"{reason}；以下为里程估算",
-                "来源": "估算",
+                "说明": s_note,
+                "来源": s_source,
                 "_slow": None,
             })
 
@@ -1207,6 +1388,10 @@ class CompareTransport(Tool):
             lines.append("")
             lines.append(f"高铁票价：{rail['reason']}")
 
+        # 中转方案明细（无直达时才有）—— 三段车要明确提示不推荐火车
+        if transit:
+            lines.extend(transit_summary(transit, origin, destination, people))
+
         # 普速明细：过夜/硬卧的判定依据要让人看得见
         slow_op = next((o for o in options if o["方式"] == "普速火车"), None)
         if slow_op and slow_op.get("_slow"):
@@ -1255,11 +1440,20 @@ class CompareTransport(Tool):
         # 有些线路能查到车次，但高铁没有二等座报价 / 没有普速车次，
         # 那几行其实是估算。笼统写「都是实时」会误导。
         real_modes = [o["方式"] for o in options if o["来源"] == "12306 实时"]
-        est_modes = [o["方式"] for o in options if o["来源"] != "12306 实时"]
-        if real_modes:
-            parts = [f"{'/'.join(real_modes)} 为 12306 实时查询（{train_date}"
-                     + (f"，高铁取 {rail['seat']}" if rail.get("seat") else "")
-                     + "）"]
+        transit_modes = [o["方式"] for o in options if o["来源"] == "中转方案"]
+        est_modes = [o["方式"] for o in options
+                     if o["来源"] not in ("12306 实时", "中转方案")]
+        if real_modes or transit_modes:
+            parts = []
+            if real_modes:
+                parts.append(f"{'/'.join(real_modes)} 为 12306 实时查询（{train_date}"
+                             + (f"，高铁取 {rail['seat']}" if rail.get("seat") else "")
+                             + "）")
+            if transit_modes:
+                parts.append(
+                    f"{'/'.join(transit_modes)} 为**中转方案**"
+                    f"（经 {transit['hub']}，价格来自实测中转表，非当日实时票价）"
+                )
             if est_modes:
                 parts.append(f"{'/'.join(est_modes)} 为估算值，非实时")
             lines.append("票价口径：" + "；".join(parts) + "，实际以购票平台为准。")
