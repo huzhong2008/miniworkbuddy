@@ -768,10 +768,16 @@ def _rail_summary(info: dict, origin: str, destination: str,
     lines.append(f"12306 实时票价（{train_date}，{seat}）")
 
     if not pick.get("ok"):
-        lines.append(
-            f"注意：{train_date} 有 {len(rows)} 个车次，但没有 {seat} 的报价，"
-            f"可能该线路没有此座席，建议换一个 seat 值"
-        )
+        if not rows:
+            lines.append(
+                f"注意：{train_date} 该线路没有直达车次（已改用里程估算）。"
+                f"两地之间可能需要中转，请自行到 12306 确认。"
+            )
+        else:
+            lines.append(
+                f"注意：{train_date} 有 {len(rows)} 个车次，但没有 {seat} 的报价，"
+                f"可能该线路没有此座席，建议换一个 seat 值"
+            )
         return lines
 
     # 按车次类型分组（G/D/Z/C/T/K...）
@@ -1131,15 +1137,38 @@ class CompareTransport(Tool):
             })
 
         # 飞机：维持估算，明确标注非实时
+        #
+        # 有些城市本身没有民航机场（如苏州），cities.csv 的「飞机替代城市」
+        # 列会指向实际要用的机场所在城市（苏州 -> 无锡硕放）。
+        # 用户选择：飞机方案完全按替代城市算（飞行里程、时长、票价都用它），
+        # 不去改坐标——苏州到别处的直线距离本身是对的，改坐标会污染天气查询。
+        plane_city = str(o.get("飞机替代城市") or "").strip()
+        plane_note = "机场远，安检与候机时间长；参考估算，非实时"
+        plane_km = km
+        if plane_city and plane_city in cities:
+            alt = cities[plane_city]
+            plane_km = haversine(
+                float(alt["纬度"]), float(alt["经度"]),
+                float(d["纬度"]), float(d["经度"]),
+            ) * 1.2
+            plane_note = (
+                f"{origin}无机场，按{plane_city}硕放机场出发计算"
+                f"（飞行里程 {plane_km:.0f} km）；参考估算，非实时"
+            )
+
         a_rate, a_fixed = rate("飞机")
-        a_price, a_minutes = calibrated.get("飞机", (round((a_rate * km + a_fixed) / 10) * 10, 90 + km / 12))
+        if "飞机" in calibrated:
+            a_price, a_minutes = calibrated["飞机"]
+        else:
+            a_price = round((a_rate * plane_km + a_fixed) / 10) * 10
+            a_minutes = 90 + plane_km / 12
         options.append({
             "方式": "飞机",
             "时长": a_minutes,
             "门到门": a_minutes + 150,     # 家→机场 60 + 提前 90
             "人均": a_price,
             "总价": a_price * people,
-            "说明": "机场远，安检与候机时间长；参考估算，非实时",
+            "说明": plane_note,
             "来源": "估算",
         })
 
@@ -1221,14 +1250,25 @@ class CompareTransport(Tool):
             f"推荐：{best['方式']}（门到门约 {best['门到门'] / 60:.1f} 小时，"
             f"{people} 人单程 {best['总价']:.0f} 元，往返共 {best['总价'] * 2:.0f} 元）"
         )
-        if rail["ok"]:
-            lines.append(
-                f"票价口径：高铁与普速火车为 12306 实时查询（{train_date}"
-                + (f"，高铁取 {rail['seat']}" if rail.get("seat") else "")
-                + "）；飞机/自驾为估算值，非实时，实际以购票平台为准。"
-            )
+
+        # 口径说明要按「每一行实际的数据来源」来写，不能只看 rail 查询是否成功：
+        # 有些线路能查到车次，但高铁没有二等座报价 / 没有普速车次，
+        # 那几行其实是估算。笼统写「都是实时」会误导。
+        real_modes = [o["方式"] for o in options if o["来源"] == "12306 实时"]
+        est_modes = [o["方式"] for o in options if o["来源"] != "12306 实时"]
+        if real_modes:
+            parts = [f"{'/'.join(real_modes)} 为 12306 实时查询（{train_date}"
+                     + (f"，高铁取 {rail['seat']}" if rail.get("seat") else "")
+                     + "）"]
+            if est_modes:
+                parts.append(f"{'/'.join(est_modes)} 为估算值，非实时")
+            lines.append("票价口径：" + "；".join(parts) + "，实际以购票平台为准。")
         else:
-            lines.append("票价口径：全部为参考估算（里程×单价，部分线路用真实参考价校准），实际以购票平台为准。")
+            reason = rail.get("reason") or "未取得 12306 数据"
+            lines.append(
+                f"票价口径：本次全部为参考估算（{reason}），"
+                f"里程×单价计算，部分线路用真实参考价校准，实际以购票平台为准。"
+            )
         return "\n".join(lines)
 
 
