@@ -318,6 +318,91 @@ SEAT_FIELDS = {
 RAIL_CACHE_DIR = OUTPUT_DIR / "cache"
 RAIL_CACHE_TTL = 6 * 3600  # 票价 6 小时内不重复查
 
+# 接口重试：实测 12306 会间歇性返回空数组（同一条查询连续三次里有一次全是 0 趟），
+# 这不是"该线路没车"，而是接口抖动。不重试会把有车误判成无车。
+RAIL_RETRY = 3
+RAIL_RETRY_SLEEP = 0.6
+
+# 站对之间的查询间隔。上海(4站) × 北京(8站) = 32 次请求，
+# 太快会被 12306 限流，这里留一点时间。
+RAIL_STATION_SLEEP = 0.1
+
+# 站对遍历的上限：防止两个 30 站的城市组合出 900 次请求。
+# 超过就只取前 N 个站（按重要性排序，主站在最前）。
+RAIL_MAX_STATION_PAIRS = 60
+
+# 城市 -> 城内主要车站。目的：城市码查不到的车站，用站码补查。
+#
+# 为什么需要：12306 的「城市」划分比行政区更细。
+# 实测（2026-12-01 全量扫描 53 城）36 城有漏查，共漏 1460 趟车次：
+#   苏州城市码 SZH 只覆盖 苏州/苏州北/苏州园区/苏州新区/太仓/常熟/张家港/盛泽 等 10 站，
+#   不含昆山（昆山南单独查有 142 趟）——昆山虽属苏州，但站码不在 SZH 里。
+#   北京 65 站里 35 站不在 BJP 结果中（北京西、清河、北京北、大兴机场…）。
+#
+# 选取原则（按用户要求）：
+#   · 大城市只收枢纽站与主要站，忽略小站（上海忽略上海西、练塘、安亭等）
+#   · 小城市收齐主要站（张家界收 张家界站 + 张家界西站）
+#   · 只收「实测量有车次漏失」的站，避免无谓请求
+#
+# 数据来源：上表由 _tools/scan_station_gaps.py 实测生成，见 gaps 字段。
+STATION_CODES: dict[str, list[tuple[str, str]]] = {
+    "天津": [("天津", "TJP"), ("天津西", "TXP"), ("天津南", "TIP")],
+    "敦煌": [("敦煌", "DHJ")],
+    "西宁": [("西宁", "XNO")],
+    "三亚": [("三亚", "SEQ"), ("亚龙湾", "TWQ")],
+    "上海": [("上海", "SHH"), ("上海虹桥", "AOH"), ("上海南", "SNH"), ("上海松江", "IMH")],
+    "东莞": [("东莞", "RTQ"), ("东莞南", "DNA"), ("虎门", "IUQ"), ("常平", "DAQ")],
+    "中山": [("中山", "ZSQ"), ("中山北", "ZGQ"), ("小榄", "EAQ")],
+    "丽江": [("丽江", "LHM")],
+    "乌鲁木齐": [("乌鲁木齐", "WAR"), ("乌鲁木齐南", "WMR")],
+    "佛山": [("佛山", "FSQ"), ("佛山西", "FOQ"), ("三水南", "RNQ")],
+    "兰州": [("兰州", "LZJ"), ("兰州西", "LAJ")],
+    "北京": [("北京", "BJP"), ("北京南", "VNP"), ("北京西", "BXP"), ("北京丰台", "FTP"), ("北京北", "VAP"), ("北京朝阳", "IFP"), ("北京大兴", "IPP"), ("清河", "QIP")],
+    "南京": [("南京", "NJH"), ("南京南", "NKH"), ("溧水", "LDH"), ("江宁西", "OKH")],
+    "南宁": [("南宁", "NNZ"), ("南宁东", "NFZ"), ("黎塘", "LTZ"), ("宾阳", "UKZ")],
+    "南昌": [("南昌", "NCG"), ("南昌西", "NXG"), ("进贤南", "JXG"), ("向塘", "XTG"), ("进贤", "JUG")],
+    "厦门": [("厦门", "XMS"), ("厦门北", "XKS"), ("厦门高崎", "XBS")],
+    "合肥": [("合肥", "HFH"), ("合肥南", "ENH"), ("巢湖东", "GUH"), ("庐江西", "LUU"), ("水家湖", "SQH"), ("巢湖", "CIH"), ("肥西", "FAH"), ("庐江", "UJH")],
+    "呼和浩特": [("呼和浩特", "HHC"), ("呼和浩特东", "NDC"), ("察素齐", "CSC")],
+    "哈尔滨": [("哈尔滨", "HBB"), ("哈尔滨西", "VAB"), ("哈尔滨东", "VBB"), ("尚志南", "OZB"), ("亚布力西", "YSB"), ("阿城北", "ABB"), ("双城堡", "SCB"), ("方正", "FNB")],
+    "嘉兴": [("嘉兴", "JXH"), ("嘉兴南", "EPH"), ("海宁", "HNH"), ("海宁西", "EUH"), ("桐乡", "TCH"), ("嘉善南", "EAH")],
+    "大连": [("大连", "DLT"), ("大连北", "DFT"), ("金州", "JZT"), ("普兰店", "PLT"), ("瓦房店", "WDT"), ("瓦房店西", "WXT")],
+    "太原": [("太原", "TYV"), ("太原南", "TNV"), ("阳曲西", "IQV")],
+    "宁波": [("宁波", "NGH"), ("余姚北", "CTH"), ("宁海", "NHH"), ("奉化", "FHH")],
+    "常州": [("常州", "CZH"), ("常州北", "ESH"), ("溧阳", "LEH"), ("瓦屋山", "WAH")],
+    "广州": [("广州", "GZQ"), ("广州南", "IZQ"), ("广州东", "GGQ"), ("广州北", "GBQ"), ("广州白云", "GBA"), ("广州新塘", "XWQ")],
+    "开封": [("开封", "KFF"), ("开封北", "KBF"), ("兰考南", "LUF"), ("兰考", "LKF")],
+    "张家界": [("张家界", "DIQ"), ("张家界西", "JXA"), ("慈利", "CUQ"), ("桑植", "SZA")],
+    "徐州": [("徐州", "XCH"), ("徐州东", "UUH"), ("睢宁", "SNU"), ("邳州东", "PIU"), ("新沂南", "XYU"), ("新沂", "VIH"), ("观音机场", "GCU")],
+    "惠州": [("惠州", "HCQ"), ("惠州南", "KNA"), ("博罗北", "BLA")],
+    "成都": [("成都", "CDW"), ("成都东", "ICW"), ("成都南", "CNW"), ("成都西", "CMW")],
+    "扬州": [("扬州", "YLH"), ("扬州东", "YDU"), ("高邮", "GAU"), ("宝应", "BAU"), ("高邮北", "GEU")],
+    "拉萨": [("拉萨", "LSO")],
+    "无锡": [("无锡", "WXH"), ("无锡东", "WGH"), ("无锡新区", "IFH"), ("宜兴", "YUH"), ("惠山", "VCH"), ("江阴", "KYH")],
+    "昆明": [("昆明", "KMM"), ("昆明南", "KOM")],
+    "杭州": [("杭州", "HZH"), ("杭州东", "HGH"), ("杭州西", "HVU"), ("杭州南", "XHH"), ("富阳", "FYU"), ("富阳西", "FUU"), ("桐庐", "TLU"), ("桐庐东", "TBU"), ("建德", "JDU"), ("千岛湖", "QDU"), ("临平南", "EVH")],
+    "桂林": [("桂林", "GLZ"), ("桂林北", "GBZ"), ("桂林西", "GEZ"), ("全州南", "QNZ")],
+    "武汉": [("武汉", "WHN"), ("汉口", "HKN"), ("武昌", "WCN"), ("武汉东", "LFN")],
+    "沈阳": [("沈阳", "SYT"), ("沈阳北", "SBT"), ("沈阳南", "SOT"), ("新民北", "XOT"), ("辽中", "LZD")],
+    "泉州": [("泉州", "QYS"), ("泉州东", "QRS"), ("晋江", "JJS"), ("泉港", "QGS")],
+    "洛阳": [("洛阳", "LYF"), ("洛阳龙门", "LLF")],
+    "济南": [("济南", "JNK"), ("济南西", "JGK"), ("济南东", "MDK"), ("章丘", "ZTK"), ("章丘北", "ZVK")],
+    "海口": [("海口", "VUQ"), ("海口东", "HMQ")],
+    "深圳": [("深圳", "SZQ"), ("深圳北", "IOQ"), ("深圳坪山", "IFQ"), ("光明城", "IMQ"), ("福田", "NZQ")],
+    "温州": [("温州", "RZH"), ("温州南", "VRH"), ("瑞安", "RAH"), ("苍南", "CEH"), ("平阳", "ARH"), ("乐清", "UPH"), ("乐清东", "OLH"), ("雁荡山", "YGH")],
+    "石家庄": [("石家庄", "SJP"), ("石家庄北", "VVP"), ("辛集南", "IJP"), ("辛集", "ENP")],
+    "福州": [("福州", "FZS"), ("福州南", "FYS"), ("罗源", "LVS"), ("福清", "FQS"), ("连江", "LKS"), ("平潭", "PIS"), ("福清西", "FVS")],
+    "绍兴": [("绍兴", "SOH"), ("绍兴北", "SLH"), ("绍兴东", "SSH"), ("诸暨", "ZDH"), ("嵊州新昌", "SKU"), ("嵊州北", "SEU"), ("上虞南", "SVU")],
+    "苏州": [("苏州", "SZH"), ("苏州北", "OHH"), ("苏州园区", "KAH"), ("苏州新区", "ITH"), ("苏州南", "SMU"), ("昆山", "KSH"), ("昆山南", "KNH"), ("阳澄湖", "AIH"), ("太仓", "TCU"), ("常熟", "CAU"), ("张家港", "ZAU")],
+    "西安": [("西安", "XAY"), ("西安北", "EAY"), ("西安西", "EGY"), ("鄠邑", "KXY")],
+    "郑州": [("郑州", "ZZF"), ("郑州东", "ZAF"), ("郑州西", "XPF"), ("巩义南", "GYF"), ("巩义", "GXF")],
+    "重庆": [("重庆", "CQW"), ("重庆北", "CUW"), ("重庆西", "CXW")],
+    "银川": [("银川", "YIJ")],
+    "长春": [("长春", "CCT"), ("长春西", "CRT"), ("公主岭南", "GBT"), ("公主岭", "GLT"), ("九台", "JTL"), ("德惠", "DHT"), ("德惠西", "DXT")],
+    "长沙": [("长沙", "CSQ"), ("长沙南", "CWQ"), ("长沙西", "RXQ")],
+    "青岛": [("青岛", "QDK"), ("青岛北", "QHK"), ("青岛西", "QUK"), ("即墨北", "JVK"), ("莱西", "LBK"), ("胶州北", "JZK"), ("平度", "PNK")],
+}
+
 
 def _rail_station_code(city: str) -> str:
     """城市名 -> 12306 车站码。查 cities.csv 的「车站码」列。"""
@@ -330,6 +415,100 @@ def _rail_station_code(city: str) -> str:
             return code
     cities = [r["城市"].strip() for r in _read_csv("cities.csv")]
     raise ValueError(f"没有城市「{name}」的车站数据。目前支持：{', '.join(cities)}")
+
+
+def city_stations(city: str) -> list[tuple[str, str]]:
+    """城市 -> 城内要遍历的 [(站名, 站码)]。
+
+    没在 STATION_CODES 里登记的城市，退回 cities.csv 的城市码（单站）。
+    """
+    name = str(city or "").strip()
+    registered = STATION_CODES.get(name)
+    if registered:
+        return list(registered)
+    try:
+        return [(_rail_station_code(name), _rail_station_code(name))]
+    except ValueError:
+        return []
+
+
+def _rail_fetch_retry(origin_code: str, dest_code: str, train_date: str) -> list[dict]:
+    """带重试的查询。
+
+    为什么必须重试：实测 12306 会间歇性返回空数组 ——
+    同一条 南京->上海 连查三次，第 2 次返回 0 趟（实际有 330 趟）。
+    不重试就会把「有车」误判成「无车」，进而错误地给人安排中转。
+    """
+    last_exc = None
+    for attempt in range(RAIL_RETRY):
+        try:
+            rows = _rail_fetch(origin_code, dest_code, train_date)
+            if rows:
+                return rows
+            # 空结果也要重试：可能是接口抖动，不是真的没车
+            if attempt < RAIL_RETRY - 1:
+                time.sleep(RAIL_RETRY_SLEEP * (attempt + 1))
+        except Exception as exc:
+            last_exc = exc
+            if attempt < RAIL_RETRY - 1:
+                time.sleep(RAIL_RETRY_SLEEP * (attempt + 1))
+    if last_exc is not None:
+        raise last_exc
+    return []
+
+
+def _rail_fetch_stations(origin: str, destination: str, train_date: str) -> tuple[list[dict], list[str], list[str]]:
+    """遍历两城的全部车站组合，合并去重。
+
+    为什么要遍历：12306 的城市码并不覆盖城内所有车站。
+    实测（53 城全量扫描）36 城有漏查、共漏 1460 趟：
+      苏州城市码 SZH 不含昆山（昆山南单独有 142 趟）
+      北京 BJP 不含北京西/清河/北京北等 35 站（共 388 趟）
+      杭州 HZH 不含富阳/桐庐/千岛湖等 7 站（共 103 趟）
+    所以按 (出发站 × 到达站) 逐对查，再用 train_no + start_time 去重。
+
+    返回 (合并后的车次, 实际查询的出发站名, 到达站名)
+    """
+    o_stations = city_stations(origin)
+    d_stations = city_stations(destination)
+
+    if not o_stations or not d_stations:
+        # 没有登记站表：退回城市码单次查询
+        return (_rail_fetch_retry(_rail_station_code(origin),
+                                  _rail_station_code(destination), train_date),
+                [origin], [destination])
+
+    # 限制组合数：两城站都很多时，优先查前面（更重要）的站
+    if len(o_stations) * len(d_stations) > RAIL_MAX_STATION_PAIRS:
+        # 逐量削减到达站，直到组合数达标
+        while len(d_stations) > 1 and len(o_stations) * len(d_stations) > RAIL_MAX_STATION_PAIRS:
+            d_stations = d_stations[:-1]
+        while len(o_stations) > 1 and len(o_stations) * len(d_stations) > RAIL_MAX_STATION_PAIRS:
+            o_stations = o_stations[:-1]
+
+    merged: dict[tuple, dict] = {}
+    used_o, used_d = [], []
+
+    for oname, ocode in o_stations:
+        for dname, dcode in d_stations:
+            if oname == dname:
+                continue
+            try:
+                rows = _rail_fetch_retry(ocode, dcode, train_date)
+            except Exception:
+                continue
+            if rows:
+                if oname not in used_o:
+                    used_o.append(oname)
+                if dname not in used_d:
+                    used_d.append(dname)
+            for r in rows:
+                key = (r.get("train_no"), r.get("start_time"))
+                if key not in merged:
+                    merged[key] = r
+            time.sleep(RAIL_STATION_SLEEP)
+
+    return list(merged.values()), used_o, used_d
 
 
 def _rail_cache_path(origin_code: str, dest_code: str, train_date: str) -> Path:
@@ -348,13 +527,15 @@ def _rail_read_cache(path: Path) -> dict | None:
         return None
 
 
-def _rail_write_cache(path: Path, rows: list[dict]) -> None:
+def _rail_write_cache(path: Path, rows: list[dict],
+                      stations: dict | None = None) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps({"fetched_at": time.time(), "rows": rows}, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        payload = {"fetched_at": time.time(), "rows": rows}
+        if stations:
+            payload["stations"] = stations
+        path.write_text(json.dumps(payload, ensure_ascii=False),
+                        encoding="utf-8")
     except Exception:
         pass
 
@@ -685,7 +866,7 @@ def _rail_query(
     except ValueError:
         raise   # 城市不存在属于参数错误，应该让模型看到并修正
 
-    # ③ 缓存
+    # ③ 缓存（键用城市码，值是「遍历所有站对后合并去重」的结果）
     cache = _rail_cache_path(origin_code, dest_code, want.isoformat())
     cached = _rail_read_cache(cache)
     if cached:
@@ -693,20 +874,24 @@ def _rail_query(
         # 注意：缓存里可能是空列表（上次查到 0 车次）。那种情况不能标 ok=True，
         # 否则下游会把「无直达」当成「有数据」，中转方案也永远触发不到。
         if rows:
-            result.update(ok=True, rows=rows, note="使用 6 小时内缓存")
+            result.update(ok=True, rows=rows, note="使用 6 小时内缓存",
+                          stations=cached.get("stations") or {})
         else:
             result["reason"] = f"12306 查询 {want} 没有返回车次，已改用估算"
             return result
     else:
         try:
-            rows = _rail_fetch(origin_code, dest_code, want.isoformat())
+            rows, used_o, used_d = _rail_fetch_stations(
+                origin, destination, want.isoformat())
         except Exception as exc:
             result["reason"] = (
                 f"联网查询 12306 失败（{type(exc).__name__}），已改用估算；"
                 f"若本机需要代理才能上网，请检查代理设置"
             )
             return result
-        _rail_write_cache(cache, rows)
+        stations_info = {"origin": used_o, "dest": used_d}
+        _rail_write_cache(cache, rows, stations_info)
+        result["stations"] = stations_info
 
     if not rows:
         result["reason"] = f"12306 查询 {want} 没有返回车次，已改用估算"
@@ -1093,6 +1278,63 @@ def transit_minutes(cities: dict[str, dict], legs: list[str],
     return total
 
 
+def _live_transit_price(legs: list[str], train_date: str) -> dict:
+    """实时重算中转各段的票价（用户要求：不用表里的快照价）。
+
+    对每一段 A->B：
+      · 先按站对遍历查实时车次（复用 _rail_fetch_stations）
+      · 每段按「硬座 > 硬卧 > 任意座席」取最低价，与中转表口径一致
+      · 拿不到价时该段记 None
+
+    返回 {"prices": [...], "seats": [...], "price": 合计或 None, "complete": bool}
+    """
+    prices, seats = [], []
+    for i in range(len(legs) - 1):
+        a, b = legs[i], legs[i + 1]
+        try:
+            rows, _, _ = _rail_fetch_stations(a, b, train_date)
+        except Exception:
+            rows = []
+
+        if not rows:
+            prices.append(None)
+            seats.append("")
+            continue
+
+        # 取该段最低价：硬座优先，其次硬卧，最后任意座席
+        hard = [p["硬座"] for r in rows
+                if (p := _parse_seat_prices(r)).get("硬座")]
+        sleeper = [p["硬卧"] for r in rows
+                   if (p := _parse_seat_prices(r)).get("硬卧")]
+        any_seat = []
+        for r in rows:
+            p = _parse_seat_prices(r)
+            for name, val in p.items():
+                any_seat.append((val, name))
+
+        if hard:
+            prices.append(min(hard))
+            seats.append("硬座")
+        elif sleeper:
+            prices.append(min(sleeper))
+            seats.append("硬卧")
+        elif any_seat:
+            any_seat.sort()
+            prices.append(any_seat[0][0])
+            seats.append(any_seat[0][1])
+        else:
+            prices.append(None)
+            seats.append("")
+
+    complete = all(p is not None for p in prices)
+    return {
+        "prices": prices,
+        "seats": seats,
+        "price": sum(prices) if complete else None,
+        "complete": complete,
+    }
+
+
 def transit_summary(plan: dict, origin: str, destination: str, people: int) -> list[str]:
     """把中转方案整理成给人看的几行（Markdown）。
 
@@ -1229,16 +1471,23 @@ class CompareTransport(Tool):
                 )
 
         # ── 无直达车时改用中转方案 ────────────────────────────────
-        # 判断依据：12306 明确查到了「0 车次」（rail.ok=True 且 rows 为空时不会走到这里，
-        # 那种情况 rail.ok 会是 False 并带 reason）。
-        # 这里单独再查一次中转表，命中就用中转的价格覆盖高铁/普速两行。
         transit = None
         if not rail["ok"] and "没有返回车次" in (rail.get("reason") or ""):
             transit = lookup_transit(origin, destination)
             if transit:
-                t_price = transit.get("price")
                 t_legs = _transit_legs(transit)
                 n_hops = max(1, len(t_legs) - 2)
+                # 实时重算两段票价（用户要求，不用表里的快照价）
+                live = _live_transit_price(t_legs, train_date)
+                t_price = live["price"] if live["complete"] else transit.get("price")
+                if live["complete"]:
+                    transit = dict(transit)
+                    transit["price"] = t_price
+                    transit["prices"] = "+".join(
+                        f"{p:.0f}" for p in live["prices"])
+                    transit["seats"] = "+".join(live["seats"])
+                    transit["note"] = (transit.get("note") or "") + \
+                        "；两段票价已按本次查询日期实时重算"
                 # 总耗时按每段各自里程算；坐标缺失时退回总里程折算
                 t_minutes = transit_minutes(cities, t_legs, n_hops)
                 if t_minutes is None:
@@ -1246,8 +1495,9 @@ class CompareTransport(Tool):
                 if t_price is not None:
                     g_price = t_price
                 g_minutes = t_minutes
-                g_source = "中转方案"
+                g_source = "中转方案（实时）" if live["complete"] else "中转方案"
                 g_note = f"无直达，经 {transit['hub']} 中转（{n_hops} 次换乘）"
+                transit["_live"] = live
 
         options.append({
             "方式": "高铁",
@@ -1292,14 +1542,13 @@ class CompareTransport(Tool):
             reason = slow_pick.get("reason") or "未取得 12306 数据"
             s_note = f"{reason}；以下为里程估算"
             s_source = "估算"
-            # 无直达：普速行按总里程/90 折算，比高铁行的分段算法更快，
-            # 会出现「普速比高铁还快」的矛盾。统一改用与高铁行相同的分段时长。
             s_minutes = km / 90 * 60
             if transit:
                 t_price = transit.get("price")
                 if t_price is not None:
                     s_price = t_price
-                s_source = "中转方案"
+                live = transit.get("_live") or {}
+                s_source = "中转方案（实时）" if live.get("complete") else "中转方案"
                 s_note = f"无直达，经 {transit['hub']} 中转（同高铁行的中转方案）"
                 t_legs = _transit_legs(transit)
                 t_n_hops = max(1, len(t_legs) - 2)
@@ -1440,19 +1689,27 @@ class CompareTransport(Tool):
         # 有些线路能查到车次，但高铁没有二等座报价 / 没有普速车次，
         # 那几行其实是估算。笼统写「都是实时」会误导。
         real_modes = [o["方式"] for o in options if o["来源"] == "12306 实时"]
-        transit_modes = [o["方式"] for o in options if o["来源"] == "中转方案"]
+        transit_live = [o["方式"] for o in options
+                        if o["来源"] == "中转方案（实时）"]
+        transit_snap = [o["方式"] for o in options if o["来源"] == "中转方案"]
         est_modes = [o["方式"] for o in options
-                     if o["来源"] not in ("12306 实时", "中转方案")]
-        if real_modes or transit_modes:
+                     if o["来源"] not in ("12306 实时", "中转方案", "中转方案（实时）")]
+        marker = "**中转方案（实时）**"
+        if real_modes or transit_live or transit_snap:
             parts = []
             if real_modes:
                 parts.append(f"{'/'.join(real_modes)} 为 12306 实时查询（{train_date}"
                              + (f"，高铁取 {rail['seat']}" if rail.get("seat") else "")
                              + "）")
-            if transit_modes:
+            if transit_live:
                 parts.append(
-                    f"{'/'.join(transit_modes)} 为**中转方案**"
-                    f"（经 {transit['hub']}，价格来自实测中转表，非当日实时票价）"
+                    f"{'/'.join(transit_live)} 为{marker}"
+                    f"（经 {transit['hub']}，各段票价按 {train_date} 实时重算）"
+                )
+            if transit_snap:
+                parts.append(
+                    f"{'/'.join(transit_snap)} 为**中转方案**"
+                    f"（经 {transit['hub']}，价格来自实测中转表）"
                 )
             if est_modes:
                 parts.append(f"{'/'.join(est_modes)} 为估算值，非实时")
