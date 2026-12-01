@@ -503,6 +503,7 @@ def load_about() -> dict:
         "tagline": ABOUT_TAGLINE,
         "repo": ABOUT_REPO,
         "facts": facts,
+        "tools": [{"name": t.name, "description": t.description} for t in TOOLS.values()],
         "city_count": len(cities),
         "cities": cities,
         "warning": warning,
@@ -650,6 +651,8 @@ ABOUT_MODAL = """
     <div class="dlg-hint" id="aboutTagline">一句话 → 自动拆步骤 → 调用工具 → 交出一份可执行的行程方案</div>
     <div class="about-body">
       <div class="about-facts" id="aboutFacts">正在读取项目数据…</div>
+      <div class="about-sec" id="aboutToolSec">可用工具 <span id="aboutToolCount">—</span></div>
+      <div class="about-tools" id="aboutTools"></div>
       <div class="about-sec">支持的城市 <span id="aboutCityCount">—</span>，点城市看景点</div>
       <input class="about-search" id="aboutSearch" placeholder="输入城市名筛选，例如：杭州">
       <div class="about-chips" id="aboutChips"></div>
@@ -718,9 +721,43 @@ function renderAboutFacts(d) {
     box.appendChild(row);
   }
   aboutEl('aboutCityCount').textContent = d.city_count ? ('共 ' + d.city_count + ' 个') : '';
+  renderAboutTools(d.tools || []);
   const repo = aboutEl('aboutRepo');
   if (d.repo) { repo.href = d.repo; }
   else { repo.style.display = 'none'; }
+}
+
+/* 十三个工具逐条列出：名字（等宽体）+ 一句话说明。
+   说明来自各工具的 description，和模型看到的说明书是同一份。 */
+function renderAboutTools(tools) {
+  const box = aboutEl('aboutTools');
+  if (!box) { return; }
+  box.innerHTML = '';
+  aboutEl('aboutToolCount').textContent = tools.length ? ('共 ' + tools.length + ' 个') : '';
+  if (!tools.length) {
+    const p = document.createElement('div');
+    p.className = 'about-hint';
+    p.textContent = '工具清单读取失败。';
+    box.appendChild(p);
+    return;
+  }
+  tools.forEach(function (t, i) {
+    const row = document.createElement('div');
+    row.className = 'about-tool';
+    const idx = document.createElement('span');
+    idx.className = 'at-idx';
+    idx.textContent = String(i + 1);
+    const name = document.createElement('code');
+    name.className = 'at-name';
+    name.textContent = t.name || '';
+    const desc = document.createElement('span');
+    desc.className = 'at-desc';
+    desc.textContent = t.description || '';
+    row.appendChild(idx);
+    row.appendChild(name);
+    row.appendChild(desc);
+    box.appendChild(row);
+  });
 }
 
 function renderAboutChips(cities, filter) {
@@ -1023,6 +1060,13 @@ PAGE = """
   .about-fact .k{flex:0 0 76px;color:#64748b}
   .about-fact .v{flex:1;word-break:break-word}
   .about-sec{margin:14px 0 6px;font-size:12.5px;color:#64748b}
+  .about-tools{display:flex;flex-direction:column;gap:5px;max-height:150px;overflow:auto;
+    padding:2px}
+  .about-tool{display:flex;gap:8px;align-items:baseline;font-size:12px;line-height:1.5}
+  .about-tool .at-idx{flex:0 0 16px;color:#94a3b8;font-variant-numeric:tabular-nums}
+  .about-tool .at-name{flex:0 0 132px;font-family:Consolas,monospace;font-size:11.5px;
+    color:#2563eb;word-break:break-all}
+  .about-tool .at-desc{flex:1;color:#475569;word-break:break-word}
   .about-search{width:100%;padding:8px 11px;border:1px solid var(--line);border-radius:9px;
     font:inherit;font-size:13px;color:var(--text);background:#fbfdff}
   .about-search:focus{outline:2px solid #dbeafe;border-color:var(--accent)}
@@ -1985,6 +2029,13 @@ PAGE_V2 = """
   .about-fact .k{flex:0 0 76px;color:var(--muted)}
   .about-fact .v{flex:1;word-break:break-word;color:#dbe7f7}
   .about-sec{margin:14px 0 6px;font-size:12.5px;color:var(--muted)}
+  .about-tools{display:flex;flex-direction:column;gap:5px;max-height:150px;overflow:auto;
+    padding:2px}
+  .about-tool{display:flex;gap:8px;align-items:baseline;font-size:12px;line-height:1.5}
+  .about-tool .at-idx{flex:0 0 16px;color:var(--dim);font-variant-numeric:tabular-nums}
+  .about-tool .at-name{flex:0 0 132px;font-family:Consolas,monospace;font-size:11.5px;
+    color:#8fb8f5;word-break:break-all}
+  .about-tool .at-desc{flex:1;color:#b9cbe2;word-break:break-word}
   .about-search{width:100%;padding:8px 11px;border:1px solid var(--stroke);border-radius:9px;
     font:inherit;font-size:13px;color:var(--text);background:rgba(8,14,25,.7)}
   .about-search:focus{outline:none;border-color:rgba(59,130,246,.7)}
@@ -2168,7 +2219,7 @@ PAGE_V2 = """
     <details class="panel process only-result" id="docCard">
       <summary>
         <span class="doc-dot">▤</span>
-        查看方案文档
+        预览方案文档
         <span class="arrow">›</span>
       </summary>
       <div class="doc-body" id="docBody"></div>
@@ -2365,10 +2416,9 @@ function renderHistory() {
         $('resMeta').textContent = relTime(h.ts);
         renderResult(h.files, viewRunId);
         setState('result');
-        // 历史记录也有方案文档，跟着一起刷新预览
+        // 历史记录也有方案文档，但默认折叠，等用户点开再解析
         docLoadedKey = '';
-        $('docCard').open = true;
-        loadDoc();
+        $('docCard').open = false;
         fetch('/stats' + (viewRunId ? ('?run=' + encodeURIComponent(viewRunId)) : ''))
           .then(function (r) { return r.json(); }).then(renderStats).catch(function () {});
       } else {
@@ -2939,9 +2989,8 @@ function startRun(explicitTask, refId) {
       stopTimer();
       setState('result');
       $('processCard').open = false;
-      // 方案文档是本次的新产物，默认展开让用户直接看到
-      $('docCard').open = true;
-      loadDoc();
+      // 方案文档默认折叠，用户点开时才解析（省一次 docx 解析）
+      $('docCard').open = false;
       $('run').disabled = false;
       $('run').textContent = '重新规划';
       const entry = { task: task, ts: Date.now(), steps: stepCount, id: lastRunId, files: lastFiles };

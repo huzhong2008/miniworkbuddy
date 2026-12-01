@@ -302,6 +302,12 @@ def estimate_route_span(origin: str, destination: str) -> dict:
 #   预售期 14 天，超出范围接口返回空数组。
 
 RAIL_API = "https://kyfw.12306.cn/otn/leftTicketPrice/queryAllPublicPrice"
+
+# 「执行票价」接口：按 train_no 查单趟车，返回的是**实际支付价**（含折扣），
+# 而上面的 queryAllPublicPrice 返回的是**公布票价**（折扣前的上限价）。
+# 两者差别很大，见 _apply_exec_price() 的说明。
+RAIL_EXEC_API = "https://kyfw.12306.cn/otn/leftTicketPrice/query"
+
 RAIL_TIMEOUT = 8
 RAIL_PRESALE_DAYS = 14
 
@@ -580,7 +586,10 @@ def _rail_write_cache(path: Path, rows: list[dict],
                       stations: dict | None = None) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"fetched_at": time.time(), "rows": rows}
+        # 不缓存 _exec_prices：那是「执行票价」，会随折扣实时变化，
+        # 缓存 6 小时再拿出来用就成了过期价。每次查询现场补（见 _enrich_exec_price）。
+        cleaned = [{k: v for k, v in r.items() if not k.startswith("_")} for r in rows]
+        payload = {"fetched_at": time.time(), "rows": cleaned}
         if stations:
             payload["stations"] = stations
         path.write_text(json.dumps(payload, ensure_ascii=False),
@@ -616,13 +625,26 @@ def _rail_fetch(origin_code: str, dest_code: str, train_date: str) -> list[dict]
 
 
 def _parse_seat_prices(row: dict) -> dict[str, float]:
-    """把一行车次的所有座席价转成 {中文名: 元}，缺失的座席不出现。"""
+    """把一行车次的所有座席价转成 {中文名: 元}，缺失的座席不出现。
+
+    优先用「执行票价」（row["_exec_prices"]，实际支付价，含折扣）；
+    没有时退回接口原始字段（那是**公布票价**，是折扣前的上限价，会偏高）。
+    见 _enrich_exec_price() 的说明。
+    """
+    exec_prices = row.get("_exec_prices")
+    source = exec_prices if isinstance(exec_prices, dict) and exec_prices else row
+
     prices: dict[str, float] = {}
     for seat_name, field in SEAT_FIELDS.items():
+        if source is exec_prices:
+            value = exec_prices.get(seat_name) or 0
+            if value > 0:
+                prices[seat_name] = float(value)
+            continue
         raw = str(row.get(field) or "").strip()
         if not raw or not raw.isdigit():
             continue
-        value = int(raw) / 10.0   # 接口单位是「分」
+        value = int(raw) / 10.0   # 接口单位是「角」的十倍写法，除以 10 得元
         if value > 0:
             prices[seat_name] = value
     return prices
@@ -638,6 +660,101 @@ def _lishi_to_minutes(lishi) -> float | None:
         return int(hours) * 60 + int(minutes)
     except ValueError:
         return None
+
+
+def _fetch_exec_prices(train_no: str, origin_code: str, dest_code: str,
+                       train_date: str) -> dict[str, float]:
+    """查单趟车的**执行票价**（实际支付价，含折扣）。失败返回 {}。
+
+    为什么需要这个函数 —— 这是本项目最隐蔽的一个 bug：
+      queryAllPublicPrice（我们原来用的）返回的是「公布票价」，
+      那是折扣前的基准价、也是执行票价的上限；
+      12306 页面上给用户看的是「执行票价」，会在此基础上打折。
+
+      实测 2026-12-02 上海虹桥→北京南 二等座：
+        公布票价 795 元（G2），执行票价 598 元（7.5 折）
+        公布票价 729 元（G2590），执行票价 563 元
+      也就是说原来报 795 元，比用户实际要付的 598 元高 33%。
+
+      用户拿 12306 页面来比对时必然对不上，所以必须取执行票价。
+    """
+    params = urllib.parse.urlencode({
+        "leftTicketDTO.train_no": train_no,
+        "leftTicketDTO.train_date": train_date,
+        "leftTicketDTO.from_station": origin_code,
+        "leftTicketDTO.to_station": dest_code,
+    })
+    request = urllib.request.Request(
+        f"{RAIL_EXEC_API}?{params}",
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            ),
+            "Referer": "https://kyfw.12306.cn/otn/leftTicket/init",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=RAIL_TIMEOUT) as resp:
+        payload = json.loads(resp.read().decode("utf-8-sig"))
+
+    data = payload.get("data") or []
+    if not data:
+        return {}
+    row = data[0].get("queryLeftNewDTO") or data[0]
+
+    prices: dict[str, float] = {}
+    for seat_name, field in SEAT_FIELDS.items():
+        raw = str(row.get(field) or "").strip()
+        if raw.isdigit() and int(raw) > 0:
+            prices[seat_name] = int(raw) / 10.0
+    return prices
+
+
+# 逐趟补查执行票价的趟数上限。
+# 每趟一次请求（约 130 ms），补全部车次太慢；而我们要的是「最便宜」和「最快」，
+# 所以只补最可能被选中的那几趟。其余车次保留公布票价，并在说明里标注。
+RAIL_EXEC_LOOKUP_MAX = 6
+
+
+def _enrich_exec_price(rows: list[dict], origin_code: str, dest_code: str,
+                       train_date: str, seat: str) -> int:
+    """给候选车次补上执行票价（写进 row["_exec_prices"]）。返回补了几趟。
+
+    补哪几趟：下游 _pick_rail_price 会同时报「最便宜」和「最省时」两趟，
+    所以这两类都要补准，否则会出现「最低 563 元、最省时 795 元」这种
+    一个执行价、一个公布价的混搭（实测就踩到了）。
+    """
+    if not rows:
+        return 0
+
+    field = SEAT_FIELDS.get(seat, "ze_price")
+
+    def pub(row) -> float:
+        raw = str(row.get(field) or "").strip()
+        return int(raw) / 10.0 if raw.isdigit() else 10 ** 9
+
+    def lishi(row) -> str:
+        return str(row.get("lishi") or "99:99")
+
+    ordered = sorted(rows, key=pub)[:RAIL_EXEC_LOOKUP_MAX]
+    # 再补最快的几趟（可能不在最便宜那批里）
+    ordered += sorted(rows, key=lishi)[:RAIL_EXEC_LOOKUP_MAX // 2]
+
+    filled = 0
+    seen: set[str] = set()
+    for row in ordered:
+        train_no = str(row.get("train_no") or "").strip()
+        if not train_no or train_no in seen:
+            continue
+        seen.add(train_no)
+        try:
+            prices = _fetch_exec_prices(train_no, origin_code, dest_code, train_date)
+        except Exception:
+            continue
+        if prices:
+            row["_exec_prices"] = prices
+            filled += 1
+    return filled
 
 
 def _filter_departed(rows: list[dict], train_date: str) -> tuple[list[dict], bool]:
@@ -955,6 +1072,13 @@ def _rail_query(
         )
         return result
 
+    # ⑤ 补执行票价（实际支付价）。
+    # queryAllPublicPrice 给的是「公布票价」= 折扣前上限，直接报会明显偏高，
+    # 用户拿 12306 页面一比就对不上。这里按座席补查最可能被选中的几趟。
+    # 补查失败不影响流程，只是那几趟仍用公布票价（说明里会标注）。
+    exec_filled = _enrich_exec_price(rows, origin_code, dest_code, want.isoformat(), seat)
+    result["exec_filled"] = exec_filled
+
     result.update(ok=True, rows=rows)
     return result
 
@@ -1049,6 +1173,15 @@ def _rail_summary(info: dict, origin: str, destination: str,
         f"最省时：{fast.get('station_train_code')} 历时 {fast.get('lishi')}，"
         f"{pick['fastest_price']:.0f} 元"
     )
+
+    # 价格口径：补贴执行票价后要说清楚，避免用户以为是"公布价"
+    filled = info.get("exec_filled") or 0
+    if filled:
+        lines.append(
+            f"价格口径：已取 12306 **执行票价**（实际支付价，含当次折扣，"
+            f"共核对 {filled} 趟）；其余车次为公布票价（折扣前上限），"
+            f"实际购票会更低。"
+        )
     # 动车更便宜时，如实说明，让用户知道还有更省的选择
     if pick["limited_to_g"] and pick["all_min"] < pick["price"]:
         lines.append(
