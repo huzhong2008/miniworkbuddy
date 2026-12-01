@@ -44,6 +44,7 @@ JS_FILLED = (
     "examples", "histList", "prefChips", "mustChips", "customChips",
     "cfgPresets", "cfgModelList", "planList", "resCards", "chain",
     "log", "stBudget", "stDays", "toolBadge", "toolCount", "files",
+    "aboutFacts", "aboutChips", "aboutSpots",
 )
 
 
@@ -169,6 +170,10 @@ def check_ids(page: str, label: str) -> list[str]:
     refs |= set(re.findall(r'\$\("([^"]+)"\)', js))
     refs |= set(re.findall(r"getElementById\('([^']+)'\)", js))
     refs |= set(re.findall(r'getElementById\("([^"]+)"\)', js))
+    # aboutEl() 是「关于本项目」弹窗里 getElementById 的简写包装。
+    # 它同样会在 id 写错时返回 null（随后 null.onclick 抛错），所以要一起查。
+    refs |= set(re.findall(r"aboutEl\('([^']+)'\)", js))
+    refs |= set(re.findall(r'aboutEl\("([^"]+)"\)', js))
 
     return [f"{label}: JS 引用了不存在的 id -> {rid}" for rid in sorted(refs - ids)]
 
@@ -215,6 +220,20 @@ def check_js_filled(page: str, label: str) -> list[str]:
     return []
 
 
+def check_placeholders(page: str, label: str) -> list[str]:
+    """页面里不能残留 {{XXX}} 占位符。
+
+    PAGE / PAGE_V2 是先在下面写好、再被 _inject_favicon / _inject_about 替换的。
+    如果替换没生效（占位符拼错、注入函数漏调用），浏览器拿到的是字面量
+    "{{ABOUT_MODAL}}"，它不报错也不显示 —— 表现为按钮点了毫无反应，
+    是最难查的一类问题。这里直接把它变成硬错误。
+    """
+    left = sorted(set(re.findall(r"\{\{[A-Z_]+\}\}", page)))
+    if not left:
+        return []
+    return [f"{label}: 残留未替换的占位符 -> {', '.join(left)}"]
+
+
 def main() -> int:
     pages = [("PAGE (/v1)", web_app.PAGE), ("PAGE_V2 (/)", web_app.PAGE_V2)]
     problems: list[str] = []
@@ -225,6 +244,7 @@ def main() -> int:
             problems += scan_js_strings(js, f"{label} script#{idx}")
         problems += check_ids(page, label)
         problems += check_balance(page, label)
+        problems += check_placeholders(page, label)
         check_js_filled(page, label)
 
     print()

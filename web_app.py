@@ -30,6 +30,12 @@ from urllib.parse import parse_qs, unquote, urlparse
 from agent.loop import run_agent
 from tools.registry import TOOLS
 
+# 「关于本项目」直接复用工具层已经在用的 CSV 读取与门票解析，
+# 保证弹窗里显示的门票文案（免费 / 40元 / 票价不明 / 可能30/45 / 待查）
+# 与 plan_itinerary、estimate_budget 的口径完全一致，不会出现
+# "弹窗写 0 元、预算按 50 元算" 这种前后矛盾。
+from tools.travel_tools import STATION_CODES, _parse_price_cell, _read_csv, _split_tags
+
 ROOT = Path(__file__).resolve().parent
 OUTPUT = ROOT / "output"
 ENV_FILE = ROOT / ".env"
@@ -342,6 +348,170 @@ def save_profile(payload: dict) -> dict:
     return {"tags": tags, "custom": custom}
 
 
+# ---------------------------------------------------------------- 关于本项目
+#
+# 界面上「关于本项目」弹窗的数据来源。
+#
+# 两条硬约束：
+#   1. **每次请求都现读 CSV**，不做模块级缓存。另一个会话正在改数据，
+#      如果缓存住，用户打开弹窗看到的就是旧数字，而且必须重启服务才刷新。
+#   2. 只读。不写 data/、不写 output/，所以共享模式与演示模式下同样可用，
+#      不需要像 /config 那样在 do_POST 里挡一道。
+
+ABOUT_REPO = "https://github.com/huzhong2008/miniworkbuddy"
+ABOUT_TITLE = "途策 TripCraft"
+ABOUT_TAGLINE = "一句话 → 自动拆步骤 → 调用工具 → 交出一份可执行的行程方案"
+
+# 城市景点列表的排序权重：有等级的景区排前面，同级别按名字排。
+_LEVEL_RANK = {"5A": 0, "4A": 1, "3A": 2, "2A": 3, "1A": 4}
+
+
+def _about_city_stats() -> tuple[list[dict], dict]:
+    """统计每个城市的景点数量，返回 (城市列表, 全局汇总)。"""
+    stats: dict[str, dict] = {}
+    total = a5 = a4 = free = reserve = 0
+
+    try:
+        rows = _read_csv("spots.csv")
+    except Exception:
+        rows = []
+
+    for row in rows:
+        city = (row.get("城市") or "").strip()
+        if not city:
+            continue
+        bucket = stats.setdefault(city, {"city": city, "spots": 0, "a5": 0, "a4": 0})
+        bucket["spots"] += 1
+        total += 1
+
+        level = (row.get("等级_景区") or "").strip().upper()
+        if level == "5A":
+            bucket["a5"] += 1
+            a5 += 1
+        elif level == "4A":
+            bucket["a4"] += 1
+            a4 += 1
+
+        # 门票口径必须和预算算法一致，所以复用 _parse_price_cell
+        if _parse_price_cell(row.get("门票"))["kind"] == "free":
+            free += 1
+        if (row.get("需预约") or "").strip() == "是":
+            reserve += 1
+
+    return list(stats.values()), {
+        "spots": total, "a5": a5, "a4": a4, "free": free, "reserve": reserve,
+    }
+
+
+def load_about() -> dict:
+    """弹窗第一屏：项目信息 + 已支持的城市清单。"""
+    city_rows = _read_csv("cities.csv")
+    per_city, agg = _about_city_stats()
+
+    by_name = {item["city"]: item for item in per_city}
+    cities: list[dict] = []
+    warning = ""
+
+    # cities.csv 是权威城市清单（含还没有景点数据的城市，例如徐州）。
+    # 顺序也以它为准，保持和文档/站表一致的手工编排。
+    for row in city_rows:
+        name = (row.get("城市") or "").strip()
+        if not name:
+            continue
+        item = by_name.get(name) or {"spots": 0, "a5": 0, "a4": 0}
+        cities.append({
+            "city": name,
+            "spots": item["spots"],
+            "a5": item["a5"],
+            "a4": item["a4"],
+        })
+
+    # 防御：spots.csv 里出现但 cities.csv 没登记的城市（当前为 0 个）也要列出来，
+    # 否则用户会看到"有景点却查不到这个城市"。
+    known = {c["city"] for c in cities}
+    for item in per_city:
+        if item["city"] not in known:
+            cities.append(item)
+    if not per_city:
+        warning = "找不到 data/spots.csv，暂时只能显示城市清单"
+
+    try:
+        transit_rows = len(_read_csv("transit_hubs.csv"))
+    except Exception:
+        transit_rows = 0
+
+    station_total = sum(len(v) for v in STATION_CODES.values())
+    with_spots = sum(1 for c in cities if c["spots"] > 0)
+
+    facts = [
+        {"k": "支持城市", "v": f"{len(cities)} 个，其中 {with_spots} 个已有景点数据"},
+        {"k": "景点数据", "v": f"{agg['spots']} 条，逐条联网核查过开放状态与门票"},
+        {"k": "5A / 4A", "v": f"{agg['a5']} 家 / {agg['a4']} 家"},
+        {"k": "免费景点", "v": f"{agg['free']} 个；需预约 {agg['reserve']} 个"},
+        {"k": "可用工具", "v": f"{len(TOOLS)} 个（规划 / 交通 / 预算 / 导出）"},
+        {"k": "铁路车站", "v": f"{len(STATION_CODES)} 城 {station_total} 站，票价直连 12306"},
+        {"k": "中转方案", "v": f"{transit_rows} 条无直达线路已全部安排中转"},
+        {"k": "技术栈", "v": "纯 Python 标准库，主循环自实现，界面零第三方依赖"},
+        {"k": "运行方式", "v": "全部数据与计算都在本机，不联网也能跑（离线模拟模式）"},
+    ]
+
+    return {
+        "ok": True,
+        "title": ABOUT_TITLE,
+        "tagline": ABOUT_TAGLINE,
+        "repo": ABOUT_REPO,
+        "facts": facts,
+        "city_count": len(cities),
+        "cities": cities,
+        "warning": warning,
+    }
+
+
+def load_city_spots(city: str) -> dict | None:
+    """弹窗第二屏：某城市已支持的景点清单。城市不存在返回 None。
+
+    这里必须把 cities.csv 也读进来：徐州这类城市在 cities.csv 里登记了、
+    但 spots.csv 里一条都没有。只查 spots.csv 的话，
+    "徐州"会和"随便输一个不存在的城市"得到同一个空结果，前端就没法区分
+    "支持但暂无景点"和"根本没有这个城市"。
+    """
+    wanted = str(city or "").strip()
+    if not wanted:
+        return None
+
+    try:
+        known = {(r.get("城市") or "").strip() for r in _read_csv("cities.csv")}
+        rows = [r for r in _read_csv("spots.csv") if (r.get("城市") or "").strip() == wanted]
+    except Exception:
+        return None
+
+    if not rows and wanted not in known:
+        return None
+
+    spots: list[dict] = []
+    for row in rows:
+        price = _parse_price_cell(row.get("门票"))["text"]
+        try:
+            minutes = int(float(str(row.get("建议时长") or "0").strip() or 0))
+        except ValueError:
+            minutes = 0
+        level = (row.get("等级_景区") or "").strip().upper()
+        spots.append({
+            "name": (row.get("名称") or "").strip(),
+            "area": (row.get("区域") or "").strip(),
+            "price": price,
+            "minutes": minutes,
+            "level": level,
+            "tags": _split_tags(row.get("标签") or ""),
+            "reserve": (row.get("需预约") or "").strip() == "是",
+            "note": (row.get("备注") or "").strip(),
+        })
+
+    spots.sort(key=lambda s: (_LEVEL_RANK.get(s["level"], 9), s["name"]))
+
+    return {"ok": True, "city": wanted, "count": len(spots), "spots": spots}
+
+
 def fetch_models(base_url: str, api_key: str) -> list[str]:
     """向服务商拉取可用模型列表（OpenAI 兼容的 GET /models）。"""
     import urllib.request
@@ -419,6 +589,250 @@ def load_env(path: Path = ROOT / ".env") -> None:
             continue
         key, value = line.split("=", 1)
         os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+# ---------------------------------------------------------------- 关于本项目弹窗
+#
+# PAGE（浅色 /v1）与 PAGE_V2（深色 /）是两份独立 HTML，但「关于本项目」的
+# 结构与逻辑完全一样，所以只写一份，用占位符注进去。
+#
+# 为什么不再复制一份 JS：这个项目吃过"改一处忘一处"的亏 —— 两页各有一份
+# openConfig，改样式时只改了其中一页。共用的东西就只留一份。
+# 唯一的例外是 CSS：两页的主题变量名不同（PAGE 用 --line/--card，
+# PAGE_V2 用 --stroke/--panel），样式没法共用，两页各写一份。
+
+ABOUT_MODAL = """
+<div class="mask" id="aboutMask">
+  <div class="dialog about-dialog">
+    <div class="dlg-title">关于本项目</div>
+    <div class="dlg-hint" id="aboutTagline">一句话 → 自动拆步骤 → 调用工具 → 交出一份可执行的行程方案</div>
+    <div class="about-body">
+      <div class="about-facts" id="aboutFacts">正在读取项目数据…</div>
+      <div class="about-sec">支持的城市 <span id="aboutCityCount">—</span>，点城市看景点</div>
+      <input class="about-search" id="aboutSearch" placeholder="输入城市名筛选，例如：杭州">
+      <div class="about-chips" id="aboutChips"></div>
+      <div class="about-spots" id="aboutSpots"></div>
+    </div>
+    <div class="dlg-actions">
+      <a class="about-repo" id="aboutRepo" href="#" target="_blank" rel="noopener">查看项目仓库 →</a>
+      <button class="about-close" id="aboutClose">关闭</button>
+    </div>
+  </div>
+</div>
+"""
+
+# 注意：下面所有文案都写成一行。Python 三引号里写 \n，渲染到浏览器就是
+# 真实换行，落在 JS 单引号字符串中间会让整个 <script> 块失效
+# （按钮看得见、点不动）。改完必须跑 scripts/check_web_ui.py。
+ABOUT_JS = """
+/* ---------- 关于本项目 ----------
+   数据全部现读后端 CSV：另一个会话改了 data/spots.csv 或 cities.csv，
+   重新打开弹窗（或刷新页面）就能看到新数字，不需要重启服务。 */
+const ABOUT_NOTE_MAX = 90;
+let aboutData = null;
+const aboutSpotCache = {};
+let aboutActive = '';
+
+function aboutEl(id) { return document.getElementById(id); }
+
+function aboutHint(text, isError) {
+  const box = aboutEl('aboutSpots');
+  if (!box) { return; }
+  box.innerHTML = '';
+  const p = document.createElement('div');
+  p.className = 'about-hint' + (isError ? ' err' : '');
+  p.textContent = text;
+  box.appendChild(p);
+}
+
+function renderAboutFacts(d) {
+  const box = aboutEl('aboutFacts');
+  box.innerHTML = '';
+  if (d.tagline) { aboutEl('aboutTagline').textContent = d.tagline; }
+  (d.facts || []).forEach(function (f) {
+    const row = document.createElement('div');
+    row.className = 'about-fact';
+    const k = document.createElement('div');
+    k.className = 'k';
+    k.textContent = f.k || '';
+    const v = document.createElement('div');
+    v.className = 'v';
+    v.textContent = f.v || '';
+    row.appendChild(k);
+    row.appendChild(v);
+    box.appendChild(row);
+  });
+  if (d.warning) {
+    const row = document.createElement('div');
+    row.className = 'about-fact';
+    const k = document.createElement('div');
+    k.className = 'k';
+    k.textContent = '注意';
+    const v = document.createElement('div');
+    v.className = 'v';
+    v.textContent = d.warning;
+    row.appendChild(k);
+    row.appendChild(v);
+    box.appendChild(row);
+  }
+  aboutEl('aboutCityCount').textContent = d.city_count ? ('共 ' + d.city_count + ' 个') : '';
+  const repo = aboutEl('aboutRepo');
+  if (d.repo) { repo.href = d.repo; }
+  else { repo.style.display = 'none'; }
+}
+
+function renderAboutChips(cities, filter) {
+  const box = aboutEl('aboutChips');
+  box.innerHTML = '';
+  const q = (filter || '').trim();
+  let shown = 0;
+  (cities || []).forEach(function (c) {
+    if (q && c.city.indexOf(q) < 0) { return; }
+    shown += 1;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'about-chip' + (c.spots ? '' : ' empty') + (c.city === aboutActive ? ' active' : '');
+    btn.textContent = c.city;
+    const n = document.createElement('b');
+    n.textContent = String(c.spots || 0);
+    btn.appendChild(n);
+    btn.onclick = function () { selectAboutCity(c.city); };
+    box.appendChild(btn);
+  });
+  if (!shown) {
+    const p = document.createElement('div');
+    p.className = 'about-hint';
+    p.textContent = '没有匹配「' + q + '」的城市。';
+    box.appendChild(p);
+  }
+}
+
+function renderAboutSpots(d) {
+  const box = aboutEl('aboutSpots');
+  box.innerHTML = '';
+  const spots = d.spots || [];
+  if (!spots.length) {
+    aboutHint('「' + d.city + '」的景点数据还没补充，目前只能做交通、中转与预算规划。', false);
+    return;
+  }
+  const head = document.createElement('div');
+  head.className = 'about-sec';
+  head.textContent = d.city + '：' + spots.length + ' 个景点';
+  box.appendChild(head);
+  spots.forEach(function (s) {
+    const item = document.createElement('div');
+    item.className = 'about-spot';
+    const h = document.createElement('div');
+    h.className = 'as-h';
+    const name = document.createElement('span');
+    name.textContent = s.name || '';
+    h.appendChild(name);
+    if (s.level) {
+      const lv = document.createElement('span');
+      lv.className = 'as-lv';
+      lv.textContent = s.level;
+      h.appendChild(lv);
+    }
+    const price = document.createElement('span');
+    price.className = 'as-p';
+    price.textContent = (s.price || '') + (s.minutes ? (' · ' + s.minutes + ' 分钟') : '');
+    h.appendChild(price);
+    item.appendChild(h);
+    const meta = [];
+    if (s.area) { meta.push(s.area); }
+    if (s.reserve) { meta.push('需预约'); }
+    if (s.tags && s.tags.length) { meta.push(s.tags.join(' / ')); }
+    if (meta.length) {
+      const m = document.createElement('div');
+      m.className = 'as-m';
+      m.textContent = meta.join(' · ');
+      item.appendChild(m);
+    }
+    if (s.note) {
+      const note = document.createElement('div');
+      note.className = 'as-note';
+      note.textContent = s.note.length > ABOUT_NOTE_MAX
+        ? (s.note.slice(0, ABOUT_NOTE_MAX) + '…') : s.note;
+      note.title = s.note;
+      item.appendChild(note);
+    }
+    box.appendChild(item);
+  });
+}
+
+function selectAboutCity(city) {
+  aboutActive = city;
+  renderAboutChips(aboutData ? aboutData.cities : [], aboutEl('aboutSearch').value);
+  if (aboutSpotCache[city]) {
+    renderAboutSpots(aboutSpotCache[city]);
+    return;
+  }
+  aboutHint('正在读取「' + city + '」的景点…', false);
+  fetch('/about/spots?city=' + encodeURIComponent(city))
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (!d.ok) {
+        aboutHint('读取失败：' + (d.error || '未知原因'), true);
+        return;
+      }
+      aboutSpotCache[city] = d;
+      renderAboutSpots(d);
+    })
+    .catch(function (e) { aboutHint('读取失败：' + e, true); });
+}
+
+function openAbout() {
+  aboutEl('aboutMask').style.display = 'flex';
+  if (aboutData) { return; }
+  aboutEl('aboutFacts').textContent = '正在读取项目数据…';
+  fetch('/about').then(function (r) { return r.json(); }).then(function (d) {
+    if (!d.ok) {
+      aboutEl('aboutFacts').textContent = '读取失败：' + (d.error || '未知原因');
+      return;
+    }
+    aboutData = d;
+    renderAboutFacts(d);
+    renderAboutChips(d.cities || []);
+  }).catch(function (e) {
+    aboutEl('aboutFacts').textContent = '读取失败：' + e;
+  });
+}
+
+function closeAbout() { aboutEl('aboutMask').style.display = 'none'; }
+
+if (aboutEl('aboutBtn')) { aboutEl('aboutBtn').onclick = openAbout; }
+aboutEl('aboutClose').onclick = closeAbout;
+aboutEl('aboutMask').onclick = function (e) {
+  if (e.target === aboutEl('aboutMask')) { closeAbout(); }
+};
+aboutEl('aboutSearch').oninput = function () {
+  renderAboutChips(aboutData ? aboutData.cities : [], this.value);
+};
+document.addEventListener('keydown', function (e) {
+  if (e.key === 'Escape' && aboutEl('aboutMask').style.display === 'flex') { closeAbout(); }
+});
+"""
+
+# 注入时发现占位符缺失就记在这里，由 main() 在 _ensure_streams() 之后打印。
+# 不能在模块导入阶段直接 print：pythonw.exe 下 sys.stdout 是 None，
+# 模块级 print 会抛 AttributeError，把整个服务启动流程搞挂。
+ABOUT_INJECT_ERRORS: list[str] = []
+
+
+def _inject_about(page: str) -> str:
+    """把共用的弹窗 HTML / JS 注入到某一页。
+
+    两个占位符**各自独立替换**：早先写成"缺任何一个就整页返回原样"，
+    结果 PAGE_V2 漏了 {{ABOUT_JS}}，连带已经把 {{ABOUT_MODAL}} 也放弃了，
+    页面上直接出现字面量 "{{ABOUT_MODAL}}" —— 按钮点了毫无反应，还不报错。
+    现在缺哪个记哪个，其余照常注入。
+    """
+    for tag, body in (("{{ABOUT_MODAL}}", ABOUT_MODAL), ("{{ABOUT_JS}}", ABOUT_JS)):
+        if tag in page:
+            page = page.replace(tag, body)
+        else:
+            ABOUT_INJECT_ERRORS.append(f"缺占位符 {tag}")
+    return page
 
 
 PAGE = """
@@ -518,6 +932,47 @@ PAGE = """
     stroke-linecap:round;stroke-linejoin:round}
   .quit-btn:hover{border-color:#dc2626;color:#dc2626}
   .quit-btn[hidden]{display:none}
+  /* 关于本项目
+     按钮本身也带 .cfg-btn，而 PAGE 的 .cfg-btn 有 margin-left:auto；
+     不覆盖成固定间距的话，浏览器会把剩余空隙平分给两个 auto 边距，
+     两个按钮之间会被拉开一大段。 */
+  .about-btn{margin-left:8px}
+  /* 用 .dialog.about-dialog 两个类提高优先级：这一条写在 PAGE 的 .dialog
+     之前，单类选择器会被后面的 .dialog{max-width:460px} 覆盖掉，
+     弹窗就卡在 460px 宽、城市列表挤成一条。 */
+  .dialog.about-dialog{max-width:660px;max-height:88vh;display:flex;flex-direction:column}
+  .about-dialog .dlg-hint{margin-bottom:10px}
+  .about-body{overflow:auto;margin:2px 0 10px;padding-right:2px}
+  .about-facts{display:flex;flex-direction:column;gap:5px;font-size:12.5px;color:#374151}
+  .about-fact{display:flex;gap:10px;line-height:1.6}
+  .about-fact .k{flex:0 0 76px;color:#64748b}
+  .about-fact .v{flex:1;word-break:break-word}
+  .about-sec{margin:14px 0 6px;font-size:12.5px;color:#64748b}
+  .about-search{width:100%;padding:8px 11px;border:1px solid var(--line);border-radius:9px;
+    font:inherit;font-size:13px;color:var(--text);background:#fbfdff}
+  .about-search:focus{outline:2px solid #dbeafe;border-color:var(--accent)}
+  .about-chips{display:flex;flex-wrap:wrap;gap:6px;max-height:150px;overflow:auto;margin-top:8px;padding:2px}
+  .about-chip{padding:4px 10px;border-radius:999px;border:1px solid var(--line);background:#fff;
+    color:#475569;font:inherit;font-size:12px;cursor:pointer}
+  .about-chip:hover{border-color:#bfdbfe;color:var(--accent);background:#f8fbff}
+  .about-chip.active{border-color:var(--accent);background:#eff6ff;color:var(--accent)}
+  .about-chip.empty{opacity:.55}
+  .about-chip b{font-weight:600;margin-left:4px;font-size:11px;color:#94a3b8}
+  .about-spots{margin-top:10px;max-height:34vh;overflow:auto}
+  .about-hint{font-size:12.5px;color:#94a3b8;padding:10px 0}
+  .about-hint.err{color:#dc2626}
+  .about-spot{padding:9px 0;border-top:1px solid var(--line)}
+  .about-spot .as-h{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;
+    font-size:13px;font-weight:600;color:#1f2937}
+  .about-spot .as-lv{font-size:10.5px;padding:1px 6px;border-radius:5px;
+    background:#eff6ff;color:#2563eb;font-weight:600}
+  .about-spot .as-p{font-size:11.5px;font-weight:400;color:#64748b}
+  .about-spot .as-m{font-size:11.5px;color:#8291a6;margin-top:2px}
+  .about-spot .as-note{font-size:11.5px;color:#94a3b8;margin-top:3px;line-height:1.6}
+  .about-repo{margin-right:auto;font-size:12px;align-self:center;color:var(--accent)}
+  .about-close{padding:9px 16px;border:1px solid var(--line);background:#fff;border-radius:9px;
+    font:inherit;font-size:13px;cursor:pointer;color:#475569}
+  .about-close:hover{border-color:var(--accent);color:var(--accent)}
   /* 服务停止后的整屏提示 */
   #stopScreen{
     display:none;position:fixed;inset:0;z-index:200;background:#f5f7fb;
@@ -623,6 +1078,7 @@ PAGE = """
       <p class="sub">一句话 → 自动拆步骤 → 调用工具 → 交出一份可执行的行程方案</p>
     </div>
     <button id="cfgBtn" class="cfg-btn">⚙ 选择大模型</button>
+    <button id="aboutBtn" class="cfg-btn about-btn">📖 关于本项目</button>
     <button id="quitBtn" class="cfg-btn quit-btn" title="停止后台服务">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v9"/><path d="M6.4 6.4a8 8 0 1 0 11.2 0"/></svg>
       <span>退出</span>
@@ -703,6 +1159,8 @@ PAGE = """
       </div>
     </div>
   </div>
+
+{{ABOUT_MODAL}}
 </div>
 
 <script>
@@ -1121,6 +1579,8 @@ document.getElementById('quitBtn').onclick = function () {
     showStopped();
   });
 };
+
+{{ABOUT_JS}}
 </script>
 </body>
 </html>
@@ -1435,6 +1895,44 @@ PAGE_V2 = """
   .quit-btn:hover{border-color:#f87171;color:#fca5a5;background:rgba(239,68,68,.12)}
   .quit-btn[hidden]{display:none}
 
+  /* 关于本项目
+     PAGE_V2 的 .cfg-btn 没有 margin-left:auto，三个按钮靠 .topbar 的 gap 排开，
+     所以这里不需要补间距（.about-btn 只是为了让两页标记一致，无样式）。
+     弹窗宽度用两个类提权，避免被后面的 .dialog 覆盖。 */
+  .dialog.about-dialog{max-width:660px;max-height:88vh;display:flex;flex-direction:column}
+  .about-dialog .dlg-hint{margin-bottom:10px}
+  .about-body{overflow:auto;margin:2px 0 10px;padding-right:2px}
+  .about-facts{display:flex;flex-direction:column;gap:5px;font-size:12.5px}
+  .about-fact{display:flex;gap:10px;line-height:1.6}
+  .about-fact .k{flex:0 0 76px;color:var(--muted)}
+  .about-fact .v{flex:1;word-break:break-word;color:#dbe7f7}
+  .about-sec{margin:14px 0 6px;font-size:12.5px;color:var(--muted)}
+  .about-search{width:100%;padding:8px 11px;border:1px solid var(--stroke);border-radius:9px;
+    font:inherit;font-size:13px;color:var(--text);background:rgba(8,14,25,.7)}
+  .about-search:focus{outline:none;border-color:rgba(59,130,246,.7)}
+  .about-chips{display:flex;flex-wrap:wrap;gap:6px;max-height:150px;overflow:auto;margin-top:8px;padding:2px}
+  .about-chip{padding:4px 10px;border-radius:999px;border:1px solid var(--stroke);
+    background:rgba(255,255,255,.04);color:#c6d5e8;font:inherit;font-size:12px;cursor:pointer}
+  .about-chip:hover{border-color:rgba(59,130,246,.6);color:#e6f0ff;background:rgba(59,130,246,.1)}
+  .about-chip.active{border-color:var(--accent);background:rgba(59,130,246,.2);color:#e8f1ff}
+  .about-chip.empty{opacity:.5}
+  .about-chip b{font-weight:600;margin-left:4px;font-size:11px;color:var(--dim)}
+  .about-spots{margin-top:10px;max-height:34vh;overflow:auto}
+  .about-hint{font-size:12.5px;color:var(--dim);padding:10px 0}
+  .about-hint.err{color:#fca5a5}
+  .about-spot{padding:9px 0;border-top:1px solid rgba(255,255,255,.08)}
+  .about-spot .as-h{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;
+    font-size:13px;font-weight:600;color:#eaf2ff}
+  .about-spot .as-lv{font-size:10.5px;padding:1px 6px;border-radius:5px;
+    background:rgba(59,130,246,.2);color:#a9cdfb;font-weight:600}
+  .about-spot .as-p{font-size:11.5px;font-weight:400;color:var(--muted)}
+  .about-spot .as-m{font-size:11.5px;color:var(--dim);margin-top:2px}
+  .about-spot .as-note{font-size:11.5px;color:var(--dim);margin-top:3px;line-height:1.6}
+  .about-repo{margin-right:auto;font-size:12px;align-self:center;color:#8fb8f5}
+  .about-close{padding:9px 16px;border-radius:10px;border:1px solid var(--stroke-2);
+    background:rgba(255,255,255,.05);color:#d7e4f6;font:inherit;font-size:13px;cursor:pointer}
+  .about-close:hover{border-color:var(--accent);color:#e6f0ff}
+
   /* 服务停止后的整屏提示 */
   #stopScreen{
     display:none;position:fixed;inset:0;z-index:200;
@@ -1510,6 +2008,7 @@ PAGE_V2 = """
     <h1>途策 <span class="en">TripCraft</span></h1>
   </div>
   <button class="cfg-btn" id="cfgBtn">⚙ 选择大模型</button>
+  <button class="cfg-btn about-btn" id="aboutBtn">📖 关于本项目</button>
   <button class="cfg-btn quit-btn" id="quitBtn" title="停止后台服务">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v9"/><path d="M6.4 6.4a8 8 0 1 0 11.2 0"/></svg>
     <span>退出</span>
@@ -1672,6 +2171,8 @@ PAGE_V2 = """
     <p>下次使用：双击桌面上的 <code>TripCraft</code> 图标。</p>
   </div>
 </div>
+
+{{ABOUT_MODAL}}
 
 <script>
 const $ = function (id) { return document.getElementById(id); };
@@ -2545,6 +3046,8 @@ $('cfgSave').onclick = function () {
 /* 启动 */
 loadHistory();
 setState('input');
+
+{{ABOUT_JS}}
 </script>
 </body>
 </html>
@@ -2820,6 +3323,45 @@ class Handler(BaseHTTPRequestHandler):
             body = json.dumps(load_profile(), ensure_ascii=False).encode("utf-8")
             return self._send(200, body, "application/json; charset=utf-8")
 
+        if path == "/about":
+            # 界面上「关于本项目」的第一屏：项目信息 + 支持城市清单。
+            # 每次现读 CSV，另一个会话改了数据，刷新弹窗就能看到新数字。
+            try:
+                payload = load_about()
+            except Exception as exc:
+                payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                return self._send(500, body, "application/json; charset=utf-8")
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            return self._send(200, body, "application/json; charset=utf-8")
+
+        if path == "/about/spots":
+            # 第二屏：某个城市已支持的景点清单
+            city = (parse_qs(parsed.query).get("city") or [""])[0]
+            if not city.strip():
+                body = json.dumps(
+                    {"ok": False, "error": "缺少城市名参数 city"},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                return self._send(400, body, "application/json; charset=utf-8")
+
+            try:
+                payload = load_city_spots(unquote(city))
+            except Exception as exc:
+                payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                return self._send(500, body, "application/json; charset=utf-8")
+
+            if payload is None:
+                body = json.dumps(
+                    {"ok": False, "error": f"没有城市「{city.strip()}」"},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                return self._send(404, body, "application/json; charset=utf-8")
+
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            return self._send(200, body, "application/json; charset=utf-8")
+
         if path == "/doc":
             # 把 .docx 解析成有序块，供前端在网页内直接展示方案文档
             query = parse_qs(parsed.query)
@@ -3048,8 +3590,8 @@ def _inject_favicon(page: str) -> str:
     return page.replace("{{FAVICON}}", f"data:image/png;base64,{data}")
 
 
-PAGE = _inject_favicon(PAGE)
-PAGE_V2 = _inject_favicon(PAGE_V2)
+PAGE = _inject_about(_inject_favicon(PAGE))
+PAGE_V2 = _inject_about(_inject_favicon(PAGE_V2))
 
 
 def lan_ip() -> str:
@@ -3075,6 +3617,11 @@ def main(argv: list[str] | None = None) -> int:
 
     _ensure_streams()
     load_env()
+
+    # 弹窗注入失败是可恢复的（页面照常工作，只是没有「关于本项目」），
+    # 但必须让人看见 —— 所以放到 stream 就绪之后打印，并写进 server.log。
+    for err in ABOUT_INJECT_ERRORS:
+        print(f"× 关于本项目弹窗注入失败：{err}（页面缺少占位符，按钮点了没反应）")
 
     args = list(sys.argv[1:] if argv is None else argv)
 
