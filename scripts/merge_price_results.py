@@ -21,6 +21,10 @@ SOURCES = ROOT / 'data' / 'price_sources.csv'
 
 SOURCE_COLS = ['城市', '景点', '门票', '口径', '来源', '备注', '补全日期']
 
+# 门票规范化规则与 apply_spot_audit.py 共用，避免两个脚本演变成两套语义
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _price_rules import VALID_KEYWORDS, normalize_price  # noqa: E402
+
 
 def load_spots() -> tuple[list[dict], list[str]]:
     with SPOTS.open('r', encoding='utf-8-sig', newline='') as f:
@@ -54,41 +58,6 @@ def main():
 
     applied, skipped_has_price, not_found, bad_value, dup = [], [], [], [], []
     today = date.today().isoformat()
-
-    VALID_KEYWORDS = ('免费', '不开放', '票价不明')
-
-    def normalize_price(raw) -> tuple[str | None, str]:
-        """返回 (单元格值, 错误原因)。支持数字与四种文字状态。"""
-        if raw is None:
-            return None, '空值'
-        if isinstance(raw, (int, float)):
-            v = int(round(float(raw)))
-            if not (0 <= v <= 2000):
-                return None, f'超范围 {v}'
-            return ('免费' if v == 0 else str(v)), ''
-
-        text = str(raw).strip()
-        if not text:
-            return None, '空值'
-        if text in VALID_KEYWORDS:
-            return text, ''
-        # 多价：可能30/45 或 可能70（单值保留不确定性）
-        if text.startswith('可能'):
-            nums = text[2:]
-            if nums and all(c.isdigit() or c in './' for c in nums):
-                return text, ''
-            return None, f'多价格式错 {text!r}'
-        # 小数（如 8.5 元）
-        try:
-            v = float(text)
-            if not (0 <= v <= 2000):
-                return None, f'超范围 {v}'
-            if v == 0:
-                return '免费', ''
-            return (str(int(round(v))) if v == int(v) else str(v)), ''
-        except ValueError:
-            pass
-        return None, f'无法识别 {text!r}'
 
     for item in payload:
         city = str(item.get('城市', '')).strip()
