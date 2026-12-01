@@ -174,7 +174,6 @@ def check_ids(page: str, label: str) -> list[str]:
     # 它同样会在 id 写错时返回 null（随后 null.onclick 抛错），所以要一起查。
     refs |= set(re.findall(r"aboutEl\('([^']+)'\)", js))
     refs |= set(re.findall(r'aboutEl\("([^"]+)"\)', js))
-
     return [f"{label}: JS 引用了不存在的 id -> {rid}" for rid in sorted(refs - ids)]
 
 

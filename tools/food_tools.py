@@ -32,20 +32,27 @@ class SearchFood(Tool):
         if not rows:
             raise ValueError(f"没有城市「{city}」的美食数据。目前支持：杭州、北京、西安、成都")
 
-        area = (area or "").strip()
+        # 区域可以给多个（排程结果里某天可能横跨「大邑县、青羊区」这样的两三个区）。
+        # 原来只做精确等于，遇到多区就直接报"没有符合条件的"，把整条美食链路断掉。
+        wanted = [a.strip() for a in str(area or "").replace("，", "、")
+                  .replace(",", "、").replace("/", "、").split("、") if a.strip()]
         cap = _num(max_price, 0)
 
-        hits = []
-        for r in rows:
-            if area and r["_区域"] != area:
-                continue
-            if cap and r["_人均"] > cap:
-                continue
-            hits.append(r)
+        def ok_price(r) -> bool:
+            return not (cap and r["_人均"] > cap)
+
+        hits = [r for r in rows if ok_price(r) and (not wanted or r["_区域"] in wanted)]
+
+        # 指定的区没有店（很常见：景区所在的区不一定有录入的美食）→ 退回全城，
+        # 并在结果里说明，而不是让整个任务失败。
+        fell_back = False
+        if not hits and wanted:
+            hits = [r for r in rows if ok_price(r)]
+            fell_back = bool(hits)
 
         if not hits:
             raise ValueError(
-                f"{city} 没有符合条件的{'『' + area + '』' if area else ''}美食"
+                f"{city} 没有符合条件的{'『' + '、'.join(wanted) + '』' if wanted else ''}美食"
                 f"（人均上限 {cap or '不限'}），请放宽条件"
             )
 
@@ -53,8 +60,12 @@ class SearchFood(Tool):
         n = max(1, min(int(limit or 8), 30))
         hits = hits[:n]
 
+        scope = ("、".join(wanted) if wanted else "全城")
+        if fell_back:
+            scope += "（该区域无收录，已放宽至全城）"
+
         lines = [
-            f"{city} 美食推荐（区域：{area or '全城'}，人均上限：{cap or '不限'}，共 {len(hits)} 条）",
+            f"{city} 美食推荐（区域：{scope}，人均上限：{cap or '不限'}，共 {len(hits)} 条）",
             "",
             "| 美食 | 类型 | 人均 | 建议餐次 | 区域 |",
             "| --- | --- | --- | --- | --- |",

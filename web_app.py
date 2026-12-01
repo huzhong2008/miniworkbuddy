@@ -28,7 +28,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 from agent.loop import run_agent
-from tools.registry import TOOLS
+from llm.client import DEMO_TASKS, demo_key_for
+from tools.registry import TOOLS, set_replay
 
 # 「关于本项目」直接复用工具层已经在用的 CSV 读取与门票解析，
 # 保证弹窗里显示的门票文案（免费 / 40元 / 票价不明 / 可能30/45 / 待查）
@@ -40,6 +41,9 @@ ROOT = Path(__file__).resolve().parent
 OUTPUT = ROOT / "output"
 ENV_FILE = ROOT / ".env"
 PORT = 8000
+
+# 离线演示的预存结果（scripts/record_demo.py 录的）
+DEMO_DIR = ROOT / "data" / "demo"
 
 # main() 里会按 --lan / --port 覆盖这两个。
 # BIND_HOST 单独记一份：/shutdown 要判断"是不是只绑了本机回环"，
@@ -239,6 +243,52 @@ def load_stats(run_id: str = "") -> dict:
 HISTORY_DIR = OUTPUT / "history"
 
 
+# ---------------------------------------------------------------- 离线演示回放
+#
+# 四个示例按钮在离线模式下走预存结果：scripts/record_demo.py 录好的
+# data/demo/<key>/replay.json 提供每个工具的返回文本，files/ 提供成品文件。
+# 主循环照常运行（真循环、真事件流），只是工具结果来自预存 —— 这样界面
+# 上的"执行过程"仍是真实发生的，不是伪造的。
+
+
+def load_demo_replay(key: str) -> dict | None:
+    """读某个示例的预存结果。缺失或损坏返回 None（调用方退回现场跑）。"""
+    if not key:
+        return None
+    path = DEMO_DIR / key / "replay.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data.get("tool_results"), dict) or not data["tool_results"]:
+        return None
+    return data
+
+
+def copy_demo_files(key: str, started: float = 0.0) -> list[dict]:
+    """把预存成品复制进 output/，返回 list_outputs 同构的清单。
+
+    必须复制而不是直接链到 data/demo/：
+      1. 结果卡片与 /doc 解析走的是 output/ 与 output/history/ 的路径
+      2. list_outputs(since=started) 按 mtime 过滤，复制后 mtime 才是"现在"
+    """
+    src_dir = DEMO_DIR / key / "files"
+    if not src_dir.is_dir():
+        return []
+    items: list[dict] = []
+    for src in sorted(src_dir.iterdir()):
+        if not src.is_file():
+            continue
+        try:
+            shutil.copy2(src, OUTPUT / src.name)
+        except Exception:
+            continue
+        items.append({"name": src.name, "size": max(1, round(src.stat().st_size / 1024))})
+    return items
+
+
 def archive_run(files: list[dict], task: str = "") -> str:
     """把本次成品复制进 output/history/<run_id>/。
 
@@ -435,11 +485,6 @@ def load_about() -> dict:
     if not per_city:
         warning = "找不到 data/spots.csv，暂时只能显示城市清单"
 
-    try:
-        transit_rows = len(_read_csv("transit_hubs.csv"))
-    except Exception:
-        transit_rows = 0
-
     station_total = sum(len(v) for v in STATION_CODES.values())
     with_spots = sum(1 for c in cities if c["spots"] > 0)
 
@@ -450,9 +495,6 @@ def load_about() -> dict:
         {"k": "免费景点", "v": f"{agg['free']} 个；需预约 {agg['reserve']} 个"},
         {"k": "可用工具", "v": f"{len(TOOLS)} 个（规划 / 交通 / 预算 / 导出）"},
         {"k": "铁路车站", "v": f"{len(STATION_CODES)} 城 {station_total} 站，票价直连 12306"},
-        {"k": "中转方案", "v": f"{transit_rows} 条无直达线路已全部安排中转"},
-        {"k": "技术栈", "v": "纯 Python 标准库，主循环自实现，界面零第三方依赖"},
-        {"k": "运行方式", "v": "全部数据与计算都在本机，不联网也能跑（离线模拟模式）"},
     ]
 
     return {
@@ -811,6 +853,26 @@ aboutEl('aboutSearch').oninput = function () {
 document.addEventListener('keydown', function (e) {
   if (e.key === 'Escape' && aboutEl('aboutMask').style.display === 'flex') { closeAbout(); }
 });
+
+/* ---------- 预存演示横幅 ----------
+   四个示例按钮在离线模式下回放的是预跑好的结果，
+   这里必须把"这不是刚算出来的"写在结果区顶部，
+   否则用户会以为票价是刚才实时查的。 */
+function showDemoBanner(recordedAt) {
+  const el = aboutEl('demoBanner');
+  if (!el) { return; }
+  el.textContent = '⚠ 本次为预存演示结果，不是实时生成'
+    + (recordedAt ? ('（数据定格于 ' + recordedAt + '）') : '')
+    + '；票价与天气请以购票平台、景区公布为准。';
+  el.style.display = 'block';
+}
+
+function hideDemoBanner() {
+  const el = aboutEl('demoBanner');
+  if (!el) { return; }
+  el.style.display = 'none';
+  el.textContent = '';
+}
 """
 
 # 注入时发现占位符缺失就记在这里，由 main() 在 _ensure_streams() 之后打印。
@@ -833,6 +895,19 @@ def _inject_about(page: str) -> str:
         else:
             ABOUT_INJECT_ERRORS.append(f"缺占位符 {tag}")
     return page
+
+
+def _inject_examples(page: str) -> str:
+    """把演示任务清单注入成 JS 数组字面量。
+
+    四个示例句原本在两页各抄一份，MockLLM 里还有第三份。
+    现在统一来自 llm/client.py 的 DEMO_TASKS，页面只拿一份 JSON。
+    """
+    if "{{EXAMPLES}}" not in page:
+        ABOUT_INJECT_ERRORS.append("缺占位符 {{EXAMPLES}}")
+        return page
+    body = json.dumps([d["task"] for d in DEMO_TASKS], ensure_ascii=False)
+    return page.replace("{{EXAMPLES}}", body)
 
 
 PAGE = """
@@ -973,6 +1048,9 @@ PAGE = """
   .about-close{padding:9px 16px;border:1px solid var(--line);background:#fff;border-radius:9px;
     font:inherit;font-size:13px;cursor:pointer;color:#475569}
   .about-close:hover{border-color:var(--accent);color:var(--accent)}
+  /* 预存演示横幅 */
+  .demo-banner{margin:4px 0 14px;padding:10px 13px;border-radius:9px;font-size:12.5px;
+    background:#fffbeb;border:1px solid #fde68a;color:#92400e;line-height:1.7}
   /* 服务停止后的整屏提示 */
   #stopScreen{
     display:none;position:fixed;inset:0;z-index:200;background:#f5f7fb;
@@ -1111,6 +1189,7 @@ PAGE = """
 
   <div class="card" id="resultCard">
     <div class="result-label">最终结果</div>
+    <div class="demo-banner" id="demoBanner" style="display:none"></div>
     <div id="resultBody"></div>
     <div class="files" id="files"></div>
   </div>
@@ -1164,12 +1243,7 @@ PAGE = """
 </div>
 
 <script>
-const EXAMPLES = [
-  '上海出发，杭州3天，两个人，预算3000，喜欢自然和人文',
-  '从北京去西安，4天，2个人，想看历史古迹，预算4000',
-  '成都3天，两个人，爱吃也爱看熊猫，节奏别太赶',
-  '广州出发去杭州，2天，一个人，预算1500，想安静一点'
-];
+const EXAMPLES = {{EXAMPLES}};
 
 const logEl = document.getElementById('log');
 const filesEl = document.getElementById('files');
@@ -1485,6 +1559,7 @@ btn.onclick = function () {
   planCounter.textContent = '';
   resultCard.style.display = 'none';
   resultBody.textContent = '';
+  hideDemoBanner();
   statusCard.style.display = 'block';
   statusText.textContent = '正在请求模型…';
   detailCard.open = true;
@@ -1522,6 +1597,9 @@ btn.onclick = function () {
       statusText.textContent = '第 ' + d.step + ' 步 · ' + d.name + (d.ok ? ' 完成' : ' 失败');
       addStep(d.ok ? 's-ok' : 's-fail', d.ok ? '✓' : '!',
         d.name + (d.ok ? ' 返回' : ' 失败'), d.result);
+    } else if (ev.kind === 'demo') {
+      // 预存演示：在结果区顶部挂一条警示，别让人误以为是刚算出来的
+      showDemoBanner(d.recorded_at);
     } else if (ev.kind === 'final') {
       statusText.textContent = '已完成';
       resultBody.textContent = d.content;
@@ -1933,6 +2011,11 @@ PAGE_V2 = """
     background:rgba(255,255,255,.05);color:#d7e4f6;font:inherit;font-size:13px;cursor:pointer}
   .about-close:hover{border-color:var(--accent);color:#e6f0ff}
 
+  /* 预存演示横幅 */
+  .demo-banner{margin:4px 0 14px;padding:10px 13px;border-radius:10px;font-size:12.5px;
+    background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.45);
+    color:#fcd34d;line-height:1.7}
+
   /* 服务停止后的整屏提示 */
   #stopScreen{
     display:none;position:fixed;inset:0;z-index:200;
@@ -2072,6 +2155,7 @@ PAGE_V2 = """
         <span class="tag" id="resTag">已完成</span>
         <span style="font-size:12.5px;color:var(--muted)" id="resMeta"></span>
       </div>
+      <div class="demo-banner" id="demoBanner" style="display:none"></div>
       <div class="cards" id="resCards"></div>
       <div class="refine">
         <input id="refineInput" placeholder="想改哪里？例如：第二天太满了，去掉一个景点，预算压到 2500">
@@ -2176,12 +2260,7 @@ PAGE_V2 = """
 
 <script>
 const $ = function (id) { return document.getElementById(id); };
-const EXAMPLES = [
-  '上海出发，杭州3天，两个人，预算3000，喜欢自然和人文',
-  '从北京去西安，4天，2个人，想看历史古迹，预算4000',
-  '成都3天，两个人，爱吃也爱看熊猫，节奏别太赶',
-  '广州出发去杭州，2天，一个人，预算1500，想安静一点'
-];
+const EXAMPLES = {{EXAMPLES}};
 
 let state = 'input';
 let history = [];
@@ -2792,6 +2871,7 @@ function startRun(explicitTask, refId) {
   $('log').innerHTML = '';
   $('chain').innerHTML = '';
   $('resCards').innerHTML = '';
+  hideDemoBanner();
   // 清掉上一版的方案文档，避免新结果出来前显示旧文档
   docLoadedKey = '';
   $('docBody').innerHTML = '';
@@ -2836,6 +2916,9 @@ function startRun(explicitTask, refId) {
       stepCount += 1;
       addRow(String(d.step), d.name, d.result, d.ok);
       $('barText').textContent = '第 ' + d.step + ' 步 · ' + d.name + (d.ok ? ' 完成' : ' 失败');
+    } else if (ev.kind === 'demo') {
+      // 预存演示：在结果区顶部挂一条警示，别让人误以为是刚算出来的
+      showDemoBanner(d.recorded_at);
     } else if (ev.kind === 'final') {
       $('resTitle').textContent = '规划完成';
       $('resTag').textContent = stepCount + ' 项校验通过';
@@ -3524,12 +3607,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, body.encode("utf-8"), "application/json; charset=utf-8")
 
     def _run(self, query: dict):
-        task = (query.get("task") or ["上海出发，杭州3天，两个人，预算3000"])[0]
+        raw_task = (query.get("task") or ["上海出发，杭州3天，两个人，预算3000"])[0]
+        task = raw_task
         must = (query.get("must") or [""])[0].strip()
         if must:
             # 把"用户点名要去的地点"拼进任务描述，模型据此调用 plan_itinerary(must_visit=...)
             task = f"{task}（用户点名必去：{must}）"
         mode = (query.get("mode") or ["mock"])[0]
+
+        # 离线演示：只有"原样点了四个示例之一"才回放预存结果。
+        # 加了必去地点、或者是在上一版基础上改，都不属于演示脚本，
+        # 照旧现场跑 —— 否则会回放出一份和用户要求无关的方案。
+        demo_key = ""
+        if mode == "mock" and not must and not (query.get("ref") or [""])[0].strip():
+            demo_key = demo_key_for(raw_task)
+        demo_data = load_demo_replay(demo_key) if demo_key else None
 
         # 会话记忆：带 ref 表示"在上一版基础上改"
         ref = (query.get("ref") or [""])[0].strip()
@@ -3564,20 +3656,37 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if mode == "mock":
                 from llm.client import MockLLM
-                llm = MockLLM()
+                llm = MockLLM(raw_task)
+                if demo_data:
+                    # 装回放表：命中的工具直接给预存结果，不联网、不落盘。
+                    # 未命中（比如脚本参数变了）就照常执行，只是会联网。
+                    set_replay(demo_data["tool_results"])
+                    emit("demo", {
+                        "key": demo_key,
+                        "recorded_at": demo_data.get("recorded_at", ""),
+                        "note": "本次为预存演示结果，票价与天气定格于录制时刻",
+                    })
             else:
                 from llm.client import LLMClient
                 llm = LLMClient()
-            run_agent(task, llm, emit=emit, history=history_msgs, preferences=preferences)
+            run_agent(raw_task if demo_data else task, llm, emit=emit,
+                      history=history_msgs, preferences=preferences)
         except Exception as exc:  # 任何异常都反馈给前端，页面不会卡住
             emit("error", {"message": f"{type(exc).__name__}: {exc}"})
         finally:
-            files = list_outputs(started)
+            # 回放表必须在 finally 里复位：漏掉会把预存结果漏给下一个请求。
+            set_replay(None)
+
+            files = copy_demo_files(demo_key, started) if demo_data else []
+            if not files:
+                files = list_outputs(started)
             run_id = archive_run(files, task)
-            emit("files", {"files": files, "run_id": run_id,
-                           "base_task": last_task, "refined": bool(history_msgs)})
-            emit("done", {"files": files, "run_id": run_id,
-                          "base_task": last_task, "refined": bool(history_msgs)})
+            extra = {"base_task": last_task, "refined": bool(history_msgs)}
+            if demo_data:
+                extra["demo"] = True
+                extra["recorded_at"] = demo_data.get("recorded_at", "")
+            emit("files", {"files": files, "run_id": run_id, **extra})
+            emit("done", {"files": files, "run_id": run_id, **extra})
 
 
 def _inject_favicon(page: str) -> str:
@@ -3590,8 +3699,8 @@ def _inject_favicon(page: str) -> str:
     return page.replace("{{FAVICON}}", f"data:image/png;base64,{data}")
 
 
-PAGE = _inject_about(_inject_favicon(PAGE))
-PAGE_V2 = _inject_about(_inject_favicon(PAGE_V2))
+PAGE = _inject_examples(_inject_about(_inject_favicon(PAGE)))
+PAGE_V2 = _inject_examples(_inject_about(_inject_favicon(PAGE_V2)))
 
 
 def lan_ip() -> str:
