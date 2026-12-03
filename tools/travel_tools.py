@@ -226,7 +226,7 @@ def _real_transfer(a: dict, b: dict) -> dict | None:
     return out if out.get("transit") or out.get("taxi") else None
 
 
-def _legs_brief(legs_json, max_legs: int = 4) -> str:
+def _legs_brief(legs_json, max_legs: int = 4, reversed_: bool = False) -> str:
     """把 legs 的 JSON 变成人能读的一句换乘说明。
 
     存进库的 legs_json 形如
@@ -234,6 +234,9 @@ def _legs_brief(legs_json, max_legs: int = 4) -> str:
     直接把它抛给用户就是一堆 JSON —— 实测很难看，所以在这里转成
       「地铁1号线 龙翔桥→武林广场 → 地铁3号线 武林广场→西溪湿地南」
     步行段不单列（总步行距离已经在外面报过了）。
+
+    reversed_=True 时把顺序和上下车站都倒过来。单向存储下查反方向会读到
+    同一条记录，不倒过来就会出现"查大雁塔→兵马俑，路线写兵马俑→大雁塔"。
     """
     if not legs_json:
         return ""
@@ -244,7 +247,7 @@ def _legs_brief(legs_json, max_legs: int = 4) -> str:
     if not isinstance(legs, list):
         return ""
 
-    parts = []
+    rides = []
     for leg in legs:
         if not isinstance(leg, dict):
             continue
@@ -254,6 +257,14 @@ def _legs_brief(legs_json, max_legs: int = 4) -> str:
         line = str(leg.get("line") or "").strip()
         got = str(leg.get("geton") or "").strip()
         off = str(leg.get("getoff") or "").strip()
+        if reversed_:
+            got, off = off, got
+        rides.append((kind, line, got, off))
+    if reversed_:
+        rides.reverse()
+
+    parts = []
+    for kind, line, got, off in rides:
         # 线路名常带括号补充说明，例如 "地铁1号线(湘湖--萧山国际机场)"，显示时截掉
         short = line.split("(")[0].split("（")[0].strip() or line
         # 高德有时把地铁线路名写成公交线路名（"7路(...地铁A1口...)"），
@@ -2697,7 +2708,7 @@ class QueryTransit(Tool):
                 bits.append("可坐地铁" if not res.get("transfers") else f"含 {metro_n} 段地铁")
             lines.append("  公交：" + "，".join(bits))
             # 换乘明细：只列乘车段，步行段合起来报一个总数就够了
-            detail = _legs_brief(res.get("legs"))
+            detail = _legs_brief(res.get("legs"), reversed_=bool(res.get("legs_reversed")))
             if detail:
                 lines.append(f"        路线：{detail}")
             if res.get("walk_m"):

@@ -446,17 +446,22 @@ def _pair_ids(a: int, b: int) -> tuple[int, int]:
 
 
 def _query_matrix(con, table: str, a: int, b: int, period: str):
-    """按单向约定查一行。正反两个方向读到的是同一条记录。"""
+    """按单向约定查一行。
+
+    返回 (row, reversed)，reversed=True 表示用户查的方向与存储方向相反。
+    反向时路线要倒着显示，否则会出现"查大雁塔→兵马俑，路线写兵马俑→大雁塔"。
+    """
     lo, hi = _pair_ids(a, b)
     cols = {
         "od_matrix": "status,duration_s,fare_yuan,walk_m,transfer_cnt,metro_cnt,"
                      "walk_heavy,legs_json,fetched_at,period",
         "taxi_matrix": "status,duration_s,distance_m,fare_yuan,fare_detail,fetched_at,period",
     }[table]
-    return con.execute(
+    row = con.execute(
         f"SELECT {cols} FROM {table} WHERE origin_id=? AND dest_id=? AND period=?",
         (lo, hi, period),
     ).fetchone()
+    return row, (a != lo)
 
 
 def lookup(
@@ -494,7 +499,7 @@ def lookup(
         out: dict = {"match": {"origin": ma, "dest": mb}}
 
         # ---- 公交 ----
-        row = _query_matrix(con, "od_matrix", a, b, period)
+        row, rev = _query_matrix(con, "od_matrix", a, b, period)
         if row is not None:
             if row["status"] == "ok":
                 out.update(
@@ -506,6 +511,7 @@ def lookup(
                     metro_cnt=row["metro_cnt"] or 0,
                     walk_heavy=bool(row["walk_heavy"]),
                     legs=row["legs_json"],
+                    legs_reversed=rev,
                     period=row["period"],
                     measured_at=row["fetched_at"],
                     mode="transit",
@@ -515,7 +521,7 @@ def lookup(
 
         # ---- 打车（即使公交查不到也要给，因为打车往往能到） ----
         # 费用直接读库里存好的值，不再现场折算。
-        trow = _query_matrix(con, "taxi_matrix", a, b, period)
+        trow, _trev = _query_matrix(con, "taxi_matrix", a, b, period)
         if trow is not None and trow["status"] == "ok":
             out["taxi"] = {
                 "duration_min": round((trow["duration_s"] or 0) / 60.0, 1),
