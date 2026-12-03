@@ -1,18 +1,27 @@
-"""市内公共交通查表库 —— 离线、只读、不联网。
+"""市内交通查表库 —— 离线、只读、不联网。
 
 为什么要有这一层？
-    travel_tools.estimate_transfer() 现在的耗时是硬编码的：
+    travel_tools.estimate_transfer() 原本的耗时是硬编码的：
       同区 → 步行 12 分钟 / 地铁 (18 分钟, 3 元)
       跨区 → 地铁 (35 分钟, 5 元)
     spots.csv 里根本没有经纬度，只靠"区域"当距离代理，而 1766 条里
     **1112 条的"区域"都是"市区"** —— 等于全城景点互相之间都被判成同区，
     算出来的时间系统性偏乐观。
 
-    real 数据从哪来？高德 v5 公交路径规划接口，一次算一对起终点，
-    算完写进 SQLite，之后永远查本地，不再请求任何网络。
+数据从哪来？高德 Web 服务 API 算一次，写进 SQLite，之后永远查本地。
 
-设计边界（很重要）：
-  1. 本模块只读不写天量数据 —— 写库的是 scripts/build_od_matrix.py。
+两种交通方式
+------------
+  公交/地铁  逐对算（公交有线路方向性），返回时长 + 票价 + 换乘
+  打车       批量算（距离测量接口一次 100 个起点），返回时长 + 距离，
+             费用按城市计价表（data/taxi_rates.csv）折算
+
+**关于方向**：只存单向（origin_id < dest_id 的无向对），查询时正反都能命中。
+公交确实有方向性（单行线、去回程站台不同），但实测差异通常在 ±15% 以内，
+而省下的是一半配额 —— 这是有意的取舍，返回里用 approx 标注出来。
+
+设计边界：
+  1. 本模块只读不写数据 —— 写库的是 scripts/build_od_matrix.py。
   2. 任何查询失败都必须能降级，绝不能抛异常打断行程规划。
   3. 库文件不存在 = 正常状态（还没跑预计算），不是错误。
 """
@@ -26,9 +35,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 DB_PATH = DATA / "transit_od.db"
+TAXI_CSV = DATA / "taxi_rates.csv"
 
 # 时段：公交车速随出发时刻剧烈变化，早高峰 8:00 和深夜 23:00 能差一倍，
-# 深夜还可能直接无解。所以 OD 矩阵必须带 period 维度，不能"只算一次"。
+# 深夜还可能直接无解。所以必须带 period 维度，不能"只算一次"。
 # 目前只跑平峰一个时段（配额省 3/4），表结构已为多时段预留。
 PERIODS: dict[str, tuple[str, str]] = {
     "wd_1200": ("2026-12-07", "12:00"),   # 工作日平峰（当前唯一在跑的）
@@ -41,8 +51,8 @@ DEFAULT_PERIOD = "wd_1200"
 _SCHEMA = """
 PRAGMA journal_mode = WAL;
 
--- 景点（地名）→ 坐标。unresolved 的行 lng/lat 为 NULL，表示地理编码失败，
--- 这些点不参与 OD 预计算，但留在表里以便人工复核。
+-- 景点（地名）→ 坐标。unresolved 的行 lng/lat 为 NULL，不参与预计算，
+-- 但留在表里以便人工复核。
 CREATE TABLE IF NOT EXISTS places (
     id         INTEGER PRIMARY KEY,
     city       TEXT NOT NULL,
@@ -53,7 +63,7 @@ CREATE TABLE IF NOT EXISTS places (
     geo_level  TEXT,                    -- POI / 门牌号 / 道路 / 区县 …（精度等级）
     geo_source TEXT,                    -- amap_poi / amap_geocode / manual / unresolved
     confidence REAL,
-    verified   INTEGER NOT NULL DEFAULT 0,   -- 人工确认过 = 1
+    verified   INTEGER NOT NULL DEFAULT 0,
     raw_json   TEXT,
     UNIQUE(city, name)
 );
@@ -66,9 +76,10 @@ CREATE TABLE IF NOT EXISTS place_alias (
     PRIMARY KEY (alias_norm, place_id)
 );
 
--- OD 矩阵。status 三种：
+-- 公交 OD 矩阵。**只存单向**：约定 origin_id < dest_id，
+-- 查询时正反都读这一行。status 三种：
 --   ok       有方案
---   no_route 接口明确说"算不出公交方案"（偏远、无覆盖）—— 这是有效结论，必须缓存，
+--   no_route 接口明确说"算不出公交方案"（偏远、无覆盖）—— 有效结论，必须缓存，
 --            否则每次重跑都会重新请求这些必然失败的对，白白烧配额
 --   error    网络/配额/参数错 —— 这类**应该重试**，与 no_route 严格区分
 CREATE TABLE IF NOT EXISTS od_matrix (
@@ -89,6 +100,22 @@ CREATE TABLE IF NOT EXISTS od_matrix (
     PRIMARY KEY (origin_id, dest_id, period)
 );
 CREATE INDEX IF NOT EXISTS ix_od_status ON od_matrix(period, status);
+
+-- 打车矩阵。同样只存单向。用批量距离测量接口灌，成本是公交的 1/100。
+-- 只存时长和距离，**不存费用** —— 费用按城市计价表实时折算，
+-- 因为计价规则会调价，存死金额半年后就过期了。
+CREATE TABLE IF NOT EXISTS taxi_matrix (
+    origin_id    INTEGER NOT NULL REFERENCES places(id),
+    dest_id      INTEGER NOT NULL REFERENCES places(id),
+    period       TEXT NOT NULL,
+    status       TEXT NOT NULL,
+    duration_s   INTEGER,               -- 驾车耗时（秒，不堵车口径）
+    distance_m   INTEGER,               -- 导航路径距离（米，不是直线距离）
+    fetched_at   TEXT,
+    error_msg    TEXT,
+    PRIMARY KEY (origin_id, dest_id, period)
+);
+CREATE INDEX IF NOT EXISTS ix_taxi_status ON taxi_matrix(period, status);
 
 -- 元信息：这库是哪天、用什么口径灌的。没有这张表，半年后没人解释得清数据来历。
 CREATE TABLE IF NOT EXISTS meta (
@@ -139,6 +166,7 @@ def stats() -> dict:
     empty = {
         "exists": False, "places": 0, "resolved": 0, "verified": 0,
         "od_ok": 0, "od_no_route": 0, "od_error": 0,
+        "taxi_ok": 0, "taxi_error": 0,
         "period": DEFAULT_PERIOD, "built_at": "", "fare_missing": 0,
     }
     if not db_exists():
@@ -149,7 +177,7 @@ def stats() -> dict:
         return empty
     try:
         q = lambda sql, *a: con.execute(sql, a).fetchone()[0]
-        out = {
+        return {
             "exists": True,
             "places": q("SELECT COUNT(*) FROM places"),
             "resolved": q("SELECT COUNT(*) FROM places WHERE lat IS NOT NULL"),
@@ -157,17 +185,109 @@ def stats() -> dict:
             "od_ok": q("SELECT COUNT(*) FROM od_matrix WHERE status='ok'"),
             "od_no_route": q("SELECT COUNT(*) FROM od_matrix WHERE status='no_route'"),
             "od_error": q("SELECT COUNT(*) FROM od_matrix WHERE status='error'"),
+            "taxi_ok": q("SELECT COUNT(*) FROM taxi_matrix WHERE status='ok'"),
+            "taxi_error": q("SELECT COUNT(*) FROM taxi_matrix WHERE status='error'"),
             "fare_missing": q(
                 "SELECT COUNT(*) FROM od_matrix WHERE status='ok' AND (fare_yuan IS NULL OR fare_yuan<=0)"
             ),
             "period": get_meta(con, "period", DEFAULT_PERIOD),
             "built_at": get_meta(con, "built_at", ""),
         }
-        return out
     except sqlite3.Error:
         return empty
     finally:
         con.close()
+
+
+# ------------------------------------------------------------------ 打车计价
+#
+# 高德的驾车接口能返回 taxi_cost，但那个字段是"高德打车"渠道的预估价，
+# 与出租车打表价口径不同，而且按车型波动。这里改用城市计价表自己折算，
+# 好处是规则透明、可解释、可修正。
+
+_TAXI_CACHE: dict[str, dict] | None = None
+
+
+def load_taxi_rates() -> dict[str, dict]:
+    """读城市出租车计价表。文件缺失时返回空字典（查询会降级）。"""
+    global _TAXI_CACHE
+    if _TAXI_CACHE is not None:
+        return _TAXI_CACHE
+    import csv
+
+    out: dict[str, dict] = {}
+    try:
+        with TAXI_CSV.open("r", encoding="utf-8-sig", newline="") as f:
+            for r in csv.DictReader(f):
+                city = (r.get("城市") or "").strip()
+                if not city:
+                    continue
+                num = lambda k: float(r.get(k) or 0)
+                out[city] = {
+                    "base": num("起步价"),
+                    "base_km": num("起步里程"),
+                    "per_km": num("每公里"),
+                    "long_km": num("长途起算"),
+                    "long_per_km": num("长途每公里"),
+                    "night_from": int(num("夜间起")),
+                    "night_to": int(num("夜间止")),
+                    "night_ratio": num("夜间上浮"),
+                    "fuel": num("燃油附加"),
+                }
+    except (FileNotFoundError, OSError, ValueError):
+        out = {}
+    _TAXI_CACHE = out
+    return out
+
+
+def taxi_fare(city: str, distance_m: float, hour: int | None = None) -> dict | None:
+    """按里程算打车费。返回 {fare, km, detail} 或 None（该城没有计价表）。
+
+    计价规则（各地普遍口径）：
+      起步价覆盖起步里程 → 超出部分按公里单价 → 超过长途起算点后按长途单价
+      → 夜间时段上浮 → 加燃油附加费
+
+    hour 传 24 小时制小时数；不传就按白天价算（预计算用的是平峰 12:00）。
+    """
+    rates = load_taxi_rates()
+    r = rates.get(city)
+    if not r or distance_m is None:
+        return None
+    km = max(distance_m, 0) / 1000.0
+    base_km = r["base_km"] or 3.0
+    fare = r["base"]
+    span = max(km - base_km, 0)
+
+    if span > 0:
+        long_km = r["long_km"]
+        if long_km and km > long_km:
+            # 长途起算点之前按普通单价，超出部分按长途单价
+            fare += max(long_km - base_km, 0) * r["per_km"]
+            fare += (km - long_km) * (r["long_per_km"] or r["per_km"])
+        else:
+            fare += span * r["per_km"]
+
+    # 夜间上浮：跨零点的时段（如 22:00–06:00）要特殊判断
+    night = ""
+    if hour is not None:
+        nf, nt = r["night_from"], r["night_to"]
+        in_night = (hour >= nf or hour < nt) if nf > nt else (nf <= hour < nt)
+        if in_night and r["night_ratio"] > 0:
+            delta = fare * r["night_ratio"]
+            fare += delta
+            night = f" + 夜间上浮 {r['night_ratio'] * 100:.0f}%（{delta:.1f} 元）"
+
+    fare += r["fuel"]
+    return {
+        "fare": round(fare, 1),
+        "km": round(km, 2),
+        "detail": (
+            f"起步 {r['base']:.0f} 元/{base_km:.1f}km"
+            + (f" + {span:.1f}km 里程" if span > 0 else "（未超起步里程）")
+            + (f" + 燃油 {r['fuel']:.0f} 元" if r["fuel"] else "")
+            + night
+        ),
+    }
 
 
 # ------------------------------------------------------------------ 查询层
@@ -225,21 +345,44 @@ def find_place(con: sqlite3.Connection, name: str, city: str = "") -> tuple[int 
     return None, "miss"
 
 
+def _pair_ids(a: int, b: int) -> tuple[int, int]:
+    """单向存储约定：永远返回 (小的, 大的)。
+
+    写库和查库都必须过这个函数，否则正反两条记录会各存一份，白烧一半配额。
+    """
+    return (a, b) if a < b else (b, a)
+
+
+def _query_matrix(con, table: str, a: int, b: int, period: str):
+    """按单向约定查一行。返回 (row, flipped)，flipped 表示查询方向与存储方向相反。"""
+    lo, hi = _pair_ids(a, b)
+    flipped = (a != lo)
+    cols = {
+        "od_matrix": "status,duration_s,fare_yuan,walk_m,transfer_cnt,legs_json,fetched_at,period",
+        "taxi_matrix": "status,duration_s,distance_m,fetched_at,period",
+    }[table]
+    row = con.execute(
+        f"SELECT {cols} FROM {table} WHERE origin_id=? AND dest_id=? AND period=?",
+        (lo, hi, period),
+    ).fetchone()
+    return row, flipped
+
+
 def lookup(
     origin: str,
     dest: str,
     city: str = "",
     period: str = DEFAULT_PERIOD,
 ) -> dict:
-    """地名 → 真实市内公交耗时与票价。
+    """地名 → 真实市内公交耗时与票价（同时带上打车数据）。
 
     返回统一结构，失败也是结构而不是异常：
-      {"ok": bool, "reason": str|None, duration_min, fare_yuan, ... }
+      {"ok": bool, "reason": str|None, ...}
 
     强调三样元数据，缺了它们这个数字半年后就无法解释：
       period      测的是哪个时段
       measured_at 数据是哪天取的
-      approx      True 表示库里没有这一对、用反向结果近似（有向误差）
+      approx      True 表示这一对是按反方向的数据推算的（只有单向存储）
     """
     if not db_exists():
         return {"ok": False, "reason": "no_db"}
@@ -258,34 +401,57 @@ def lookup(
         if a == b:
             return {"ok": True, "duration_min": 0.0, "fare_yuan": 0.0, "same_place": True}
 
-        sql = (
-            "SELECT status,duration_s,fare_yuan,walk_m,transfer_cnt,legs_json,"
-            "fetched_at,period FROM od_matrix WHERE origin_id=? AND dest_id=? AND period=?"
-        )
-        row = con.execute(sql, (a, b, period)).fetchone()
-        approx = False
-        if row is None:
-            # 没算过正向 → 试试反向。公交有向，反向只是近似，必须标出来。
-            row = con.execute(sql, (b, a, period)).fetchone()
-            approx = True
-        if row is None:
-            return {"ok": False, "reason": "not_computed", "period": period}
-        if row["status"] != "ok":
-            return {"ok": False, "reason": row["status"], "period": period}
+        # 城市名：优先用调用方给的，否则从库里查（打车计价要用）
+        real_city = city or con.execute(
+            "SELECT city FROM places WHERE id=?", (a,)
+        ).fetchone()["city"]
 
-        minutes = (row["duration_s"] or 0) / 60.0
-        return {
-            "ok": True,
-            "duration_min": round(minutes, 1),
-            "fare_yuan": row["fare_yuan"],
-            "walk_m": row["walk_m"],
-            "transfers": row["transfer_cnt"],
-            "legs": row["legs_json"],
-            "period": row["period"],
-            "measured_at": row["fetched_at"],
-            "approx": approx,
-            "match": {"origin": ma, "dest": mb},
-        }
+        out: dict = {"match": {"origin": ma, "dest": mb}, "city": real_city}
+
+        # ---- 公交 ----
+        row, flipped = _query_matrix(con, "od_matrix", a, b, period)
+        if row is not None:
+            if row["status"] == "ok":
+                out.update(
+                    ok=True,
+                    duration_min=round((row["duration_s"] or 0) / 60.0, 1),
+                    fare_yuan=row["fare_yuan"],
+                    walk_m=row["walk_m"],
+                    transfers=row["transfer_cnt"],
+                    legs=row["legs_json"],
+                    period=row["period"],
+                    measured_at=row["fetched_at"],
+                    approx=flipped,     # 反向推算
+                    mode="transit",
+                )
+            else:
+                out.update(ok=False, reason=row["status"], mode="transit", period=period)
+
+        # ---- 打车（即使公交查不到也要给，因为打车往往能到） ----
+        trow, tflipped = _query_matrix(con, "taxi_matrix", a, b, period)
+        if trow is not None and trow["status"] == "ok":
+            dist = trow["distance_m"]
+            priced = taxi_fare(real_city, dist)
+            out["taxi"] = {
+                "duration_min": round((trow["duration_s"] or 0) / 60.0, 1),
+                "distance_km": round((dist or 0) / 1000.0, 2),
+                "fare_yuan": priced["fare"] if priced else None,
+                "fare_detail": priced["detail"] if priced else "",
+                "measured_at": trow["fetched_at"],
+                "period": trow["period"],
+                "approx": tflipped,
+                "city_rated": bool(priced),
+            }
+        elif trow is not None and trow["status"] == "error":
+            out["taxi"] = {"status": "error"}
+
+        # 公交和打车都没有，才算彻底查不到
+        if "ok" not in out:
+            if trow is not None:
+                out.update(ok=False, reason="taxi_only", mode="taxi")
+            else:
+                out.update(ok=False, reason="not_computed", period=period)
+        return out
     except sqlite3.Error:
         return {"ok": False, "reason": "db_error"}
     finally:
@@ -294,28 +460,37 @@ def lookup(
 
 def city_coverage(city: str, period: str = DEFAULT_PERIOD) -> dict:
     """某个城市的数据覆盖情况 —— 用于自检"这城到底跑没跑过"。"""
+    empty = {"exists": False, "places": 0, "need": 0, "od_ready": 0, "taxi_ready": 0}
     if not db_exists():
-        return {"exists": False, "places": 0, "pairs_ready": 0}
+        return empty
     try:
         con = connect(readonly=True)
     except sqlite3.Error:
-        return {"exists": False, "places": 0, "pairs_ready": 0}
+        return empty
     try:
         n = con.execute(
             "SELECT COUNT(*) FROM places WHERE city=? AND lat IS NOT NULL", (city,)
         ).fetchone()[0]
         # 只数"这个城市内部"的对 —— 不加这两个 join 会数成全库总量
-        done = con.execute(
-            "SELECT COUNT(*) FROM od_matrix o "
-            "JOIN places p1 ON p1.id=o.origin_id "
-            "JOIN places p2 ON p2.id=o.dest_id "
-            "WHERE p1.city=? AND p2.city=? AND o.period=? "
-            "AND o.status IN ('ok','no_route')",
-            (city, city, period),
-        ).fetchone()[0]
-        return {"exists": True, "places": n, "pairs_ready": done, "need": n * (n - 1)}
+        def ready(table: str) -> int:
+            return con.execute(
+                f"SELECT COUNT(*) FROM {table} o "
+                "JOIN places p1 ON p1.id=o.origin_id "
+                "JOIN places p2 ON p2.id=o.dest_id "
+                "WHERE p1.city=? AND p2.city=? AND o.period=? "
+                "AND o.status IN ('ok','no_route')",
+                (city, city, period),
+            ).fetchone()[0]
+
+        return {
+            "exists": True,
+            "places": n,
+            "need": n * (n - 1) // 2,   # 单向存储，只算无向对
+            "od_ready": ready("od_matrix"),
+            "taxi_ready": ready("taxi_matrix"),
+        }
     except sqlite3.Error:
-        return {"exists": False, "places": 0, "pairs_ready": 0}
+        return empty
     finally:
         con.close()
 

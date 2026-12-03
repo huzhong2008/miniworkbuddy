@@ -33,8 +33,15 @@ import urllib.parse
 import urllib.request
 
 TRANSIT_API = "https://restapi.amap.com/v5/direction/transit/integrated"
+DRIVING_API = "https://restapi.amap.com/v5/direction/driving"
+DISTANCE_API = "https://restapi.amap.com/v3/distance"
 POI_API = "https://restapi.amap.com/v5/place/text"
 GEO_API = "https://restapi.amap.com/v3/geocode/geo"
+
+# 距离测量接口一次最多 100 个起点（公交模式只有 20 个）。
+# 这是整个方案里最省配额的地方：打车数据用批量接口，
+# 成本比逐对请求低两个数量级。
+DISTANCE_BATCH = 100
 
 # 个人认证 QPS 上限就是 3，超了会被限流。留一点余量。
 DEFAULT_QPS = 2.5
@@ -311,6 +318,64 @@ def _pack(t: dict) -> dict:
         "transfer_cnt": transfers,
         "legs": legs,
     }
+
+
+# ---------------------------------------------------------------- 打车（批量）
+
+def distance_batch(
+    origins: list[tuple[float, float]],
+    destination: tuple[float, float],
+    key: str = "",
+    type_: int = 1,
+    timeout: int = 20,
+) -> dict[int, dict]:
+    """一次算「多个起点 → 单个终点」的驾车距离与耗时。
+
+    这是官方「距离测量」接口，type=1 表示驾车导航距离（会考虑路况）。
+    返回 {起点序号(从0开始): {distance_m, duration_s}}，失败的点不出现在结果里。
+
+    为什么用这个而不是逐对调驾车路径规划：
+      一次能传 100 个起点。杭州 61 个景点算全矩阵，逐对要 1830 次，
+      批量只要 61 次 —— 差 30 倍。全库 1766 个点差 45 倍。
+    """
+    key = key or get_key()
+    if not origins:
+        return {}
+    chunk = origins[:DISTANCE_BATCH]
+    if len(origins) > DISTANCE_BATCH:
+        raise ValueError(f"一次最多 {DISTANCE_BATCH} 个起点，收到 {len(origins)}")
+
+    p = {
+        "key": key,
+        "origins": "|".join(f"{o[0]:.6f},{o[1]:.6f}" for o in chunk),
+        "destination": f"{destination[0]:.6f},{destination[1]:.6f}",
+        "type": type_,
+        "output": "JSON",
+    }
+    try:
+        payload = _call_with_retry(DISTANCE_API, p, timeout=timeout)
+    except AmapError:
+        return {}
+
+    out: dict[int, dict] = {}
+    for item in payload.get("results") or []:
+        # origin_id 从 1 开始编号，转成 0 基
+        try:
+            idx = int(item.get("origin_id")) - 1
+        except (TypeError, ValueError):
+            continue
+        if idx < 0:
+            continue
+        try:
+            dist = int(float(item.get("distance") or 0))
+            dur = int(float(item.get("duration") or 0))
+        except (TypeError, ValueError):
+            continue
+        # 接口会给"无路可达"的点返回 distance=0 或空，这种情况跳过
+        if dist <= 0:
+            continue
+        out[idx] = {"distance_m": dist, "duration_s": dur}
+    return out
 
 
 # ---------------------------------------------------------------- 限流器

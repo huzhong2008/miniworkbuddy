@@ -29,10 +29,14 @@ Thumbs.db
 
 # 本地备份
 *.bak
-# 市内交通 OD 库：体积大、与高德配额绑定，由 scripts/build_od_matrix.py 本地生成
+# 市内交通库：体积大、与高德配额绑定，由 scripts/build_od_matrix.py 本地生成
 data/transit_od.db
 data/transit_od.db-wal
 data/transit_od.db-shm
+# 测试用的临时库（含 WAL/SHM 兄弟文件，容易漏删）
+data/_*.db
+data/_*.db-wal
+data/_*.db-shm
 data/_test_tmp/
 # 用户的个人偏好（本地生成，不进仓库）
 data/profile.json
