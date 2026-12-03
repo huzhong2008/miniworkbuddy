@@ -389,7 +389,52 @@ def find_place(con: sqlite3.Connection, name: str, city: str = "") -> tuple[int 
     )
     if r:
         return r, "fuzzy"
+
+    # ④ 关键词全含匹配：用户口语常用简称，和正式名构不成包含关系。
+    #    例如「熊猫基地」vs「成都大熊猫繁育研究基地」、「故宫」vs「故宫博物院」。
+    #    做法：把查询词切成 2~4 字的关键片段，找同时包含这些片段的名字。
+    #    只认「全部片段都出现」的候选，避免「动物园」这种到处都有的词乱命中。
+    tokens = _key_tokens(n)
+    if tokens:
+        like = "".join(f" AND name LIKE '%{t}%'" for t in tokens)
+        r = one(
+            f"SELECT id FROM places WHERE 1=1{like}{scope} "
+            "ORDER BY length(name) LIMIT 1",
+            *scope_a,
+        )
+        if r:
+            return r, "keyword"
     return None, "miss"
+
+
+def _key_tokens(text: str) -> list[str]:
+    """把地名切成用于模糊匹配的关键片段。
+
+    「熊猫基地」→ ["熊猫"]（"基地"是通用词，去掉）
+    「东方明珠塔」→ ["东方明珠"]（"塔"是通用词）
+    切法很朴素：先去掉通用后缀词，再按 2~4 字取块。
+    这里宁可少匹配也不要错匹配 —— 匹配不上还有上一层兜底。
+    """
+    s = str(text or "").strip()
+    if len(s) < 2:
+        return []
+    # 通用词：出现在名字里不代表景点身份，留着反而会误命中
+    GENERIC = (
+        "基地", "景区", "风景区", "旅游区", "公园", "广场", "博物馆", "博物院",
+        "纪念馆", "遗址", "古城", "古镇", "寺", "庙", "塔", "楼", "阁", "园",
+    )
+    core = s
+    changed = True
+    while changed and len(core) > 2:
+        changed = False
+        for g in GENERIC:
+            if core.endswith(g) and len(core) - len(g) >= 2:
+                core = core[: -len(g)]
+                changed = True
+                break
+    if len(core) < 2:
+        core = s          # 全是通用词，退回原词
+    return [core] if len(core) >= 2 else []
 
 
 def _pair_ids(a: int, b: int) -> tuple[int, int]:

@@ -2728,7 +2728,9 @@ class QueryTransit(Tool):
             lines.append("  （公交数据尚未覆盖这一对，只有打车数据）")
 
         warn = []
-        if res.get("match") and any(v in ("fuzzy", "alias") for v in res["match"].values()):
+        if res.get("match") and any(
+            v in ("fuzzy", "alias", "keyword") for v in res["match"].values()
+        ):
             warn.append("地名是模糊匹配到的，请确认是不是你要的地点")
 
         period = res.get("period") or taxi.get("period") or transit_db.DEFAULT_PERIOD

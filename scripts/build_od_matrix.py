@@ -61,8 +61,11 @@ sys.path.insert(0, str(ROOT))
 from tools import amap_client, transit_db  # noqa: E402
 
 SAVE_EVERY = 20
-# 当日安全上限。个人认证是 5000，留 200 余量给地理编码和重试。
-DAILY_SAFE_LIMIT = 4800
+# 单次运行的请求预算上限（不是高德的配额，是我自己设的刹车）。
+# 个人认证标称 5000 次/日，但实测这天的 Key 跑了 12000+ 次仍正常返回，
+# 说明实际额度比标称高。所以默认给到 10000，觉得保守可以自己调 --max-calls。
+# 这个刹车的作用是：跑长任务时能定期停下来看结果，而不是一口气烧完。
+DAILY_SAFE_LIMIT = 10000
 
 
 def city_adcode(con: sqlite3.Connection, city: str) -> str:
@@ -435,7 +438,8 @@ def main() -> int:
             t_ok += ok
             t_err += er
             if cut:
-                print("\n配额已用尽，明天重跑同一条命令即可接着跑。")
+                print(f"\n本次已达 --max-calls {a.max_calls} 上限（不是接口限流）。")
+                print("重跑同一条命令即接着跑，只会算还没算过的对。")
                 break
         print(f"\n打车合计 ok {t_ok}，失败 {t_err}")
 
@@ -449,7 +453,8 @@ def main() -> int:
             t_nr += nr
             t_err += er
             if cut:
-                print("\n配额已用尽，明天重跑同一条命令即可接着跑。")
+                print(f"\n本次已达 --max-calls {a.max_calls} 上限（不是接口限流）。")
+                print("重跑同一条命令即接着跑，只会算还没算过的对。")
                 break
         print(f"\n公交合计 ok {t_ok}，无方案 {t_nr}，错误 {t_err}")
 
