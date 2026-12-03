@@ -268,8 +268,11 @@ def _legs_brief(legs_json, max_legs: int = 4, reversed_: bool = False) -> str:
         # 线路名常带括号补充说明，例如 "地铁1号线(湘湖--萧山国际机场)"，显示时截掉
         short = line.split("(")[0].split("（")[0].strip() or line
         # 高德有时把地铁线路名写成公交线路名（"7路(...地铁A1口...)"），
-        # kind 已由线路名判定过，这里补一个明确的方式标识，别让人当成公交
-        if kind in ("metro", "rail") and not short.startswith("地铁"):
+        # kind 已由线路名判定过，这里补一个明确的方式标识，别让人当成公交。
+        # 已经是"地铁X号线""轨道交通X号线"的不要重复加前缀。
+        if kind in ("metro", "rail") and not short.startswith(
+            ("地铁", "轨道交通", "轻轨", "磁浮", "有轨电车", "APM")
+        ):
             short = f"地铁·{short}"
         if got and off:
             parts.append(f"{short} {got}→{off}")
@@ -2707,6 +2710,14 @@ class QueryTransit(Tool):
             if metro_n:
                 bits.append("可坐地铁" if not res.get("transfers") else f"含 {metro_n} 段地铁")
             lines.append("  公交：" + "，".join(bits))
+            # 票价几十上百的不是错，是跨县/含轮渡的长途线路（机场大巴、城乡公交）。
+            # 不说明的话用户会以为我们把打车价当成公交价了。
+            fare = res.get("fare_yuan")
+            if fare is not None and fare >= 20:
+                lines.append(
+                    f"        （这条路要跨县、含轮渡或机场班线，所以票价 {fare:.0f} 元，"
+                    "不是普通市内公交价）"
+                )
             # 换乘明细：只列乘车段，步行段合起来报一个总数就够了
             detail = _legs_brief(res.get("legs"), reversed_=bool(res.get("legs_reversed")))
             if detail:
