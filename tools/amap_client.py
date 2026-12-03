@@ -135,10 +135,75 @@ def _call_with_retry(url: str, params: dict, retries: int = 3, timeout: int = 12
 
 # ---------------------------------------------------------------- 地名 → 坐标
 
-def poi_search(keyword: str, city: str, key: str = "") -> dict | None:
+# 高德 POI 搜索会"尽力"返回一个结果，哪怕完全不相关。实测：
+#   查「银屏山森林公园」→ 返回「蜀山森林公园」
+#   查「安徽东庵省级森林公园」→ 返回「蜀山森林公园」
+#   查「合肥市文化馆」→ 返回「安徽博物院」
+# 这类结果坐标完全错，而且不会报错。所以必须自己做相关度校验，
+# 否则三个不同的山会被定位到同一个点（合肥实测就是这样，那一组
+# 的公交方案 96% 步行过多）。
+_NAME_STOP = set("省市县区镇乡村街道路号大院新旧老")
+
+# 这些字在景区名里到处都是，重合了也说明不了是同一个地方。
+# 反例：「银屏山森林公园」vs「蜀山森林公园」共用 山/森/林/公/园 5 个字，
+# 按字算重合度能到 0.71，但这是两座完全不同的山（相距 40 公里）。
+_NAME_GENERIC = set(
+    "山森林公园湖河江岛寺庙塔楼阁殿堂馆院宫观园陵墓城古镇街村"
+    "风景名胜区旅游景区国家省市县区镇乡村"
+)
+
+
+def _name_overlap(query: str, matched: str) -> float:
+    """查询词与返回名的**实义词**重合度（0~1）。
+
+    衡量的是"返回的名字是否包含了查询词里那些能区分地方的字"。
+    比较的是集合，所以「银屏山森林公园」vs「银屏山」：
+      q_all={银,屏,山,森,林,公,园}, m_all={银,屏,山}
+      两边都有的通字={山}（森/林/公/园 只在查询词里出现，不该剔）
+      q={银,屏,森,林,公,园}, m={银,屏}
+      交集 2 / 分母 6 = 0.33
+
+    分母用 q 的大小会让"名字越啰嗦分越低"，不公平。改成用
+    「实义字 / 两边共同的实义字」衡量，并允许 m 是 q 的子集时给满分。
+    """
+    q_all = {c for c in str(query or "") if c.strip() and c not in _NAME_STOP}
+    m_all = {c for c in str(matched or "") if c.strip() and c not in _NAME_STOP}
+    if not q_all or not m_all:
+        return 0.0
+
+    # 先看"去通字"之后还有没有共同点
+    def solid(s: set[str]) -> set[str]:
+        return {c for c in s if c not in _NAME_GENERIC}
+
+    common = q_all & m_all
+    # 关键判断：返回名里的实义字有多少被查询词覆盖
+    # 「银屏山」的实义字 {银,屏} 全在查询词里 → 覆盖 1.0
+    m_solid = solid(m_all)
+    if m_solid:
+        covered = len(m_solid & q_all) / len(m_solid)
+        # 同时要求覆盖的是查询词里"有区分度"的部分
+        q_solid = solid(q_all)
+        if q_solid:
+            covered = max(covered, len(q_solid & m_all) / len(q_solid))
+        return covered
+    # 返回名全是通字（"博物馆""公园"），退回按字比
+    return len(common) / len(q_all)
+
+
+# 低于这个重合度就当没搜到。0.34 是实测调出来的：
+#   「银屏山森林公园」vs「蜀山森林公园」→ 只共用"山森林公"，重合 0.43，
+#   但这个结果明显是错的 —— 所以对「地名类」查询阈值要更严。
+MIN_NAME_OVERLAP = 0.5
+
+
+def poi_search(keyword: str, city: str, key: str = "", strict: bool = True) -> dict | None:
     """POI 搜索 2.0。"望京SOHO""国贸三期"这类 POI 名最准。
 
     必须限定 region —— "人民广场""博物馆"全国几十个，不限定必然串。
+
+    strict=True 时会校验返回名与查询词的重合度，太低就当成未命中返回 None，
+    交给上一层去试其它查询词或地理编码。宁可定位不到，也不要定位到错的地方 ——
+    错坐标不会报错，只会让后面所有耗时数据都是错的。
     """
     key = key or get_key()
     p = {
@@ -153,22 +218,31 @@ def poi_search(keyword: str, city: str, key: str = "") -> dict | None:
     pois = payload.get("pois") or []
     if not pois:
         return None
-    # POI 搜索已按相关度排序，取第一条
-    first = pois[0]
-    loc = str(first.get("location") or "")
-    if "," not in loc:
-        return None
-    lng, lat = (float(x) for x in loc.split(",")[:2])
-    return {
-        "lng": lng,
-        "lat": lat,
-        "adcode": str(first.get("adcode") or ""),
-        "geo_level": "POI",
-        "geo_source": "amap_poi",
-        "confidence": 0.8,
-        "matched_name": first.get("name"),
-        "raw": first,
-    }
+    # POI 搜索已按相关度排序，逐条看，取第一条通过校验的
+    for first in pois[:5]:
+        loc = str(first.get("location") or "")
+        if "," not in loc:
+            continue
+        name = str(first.get("name") or "")
+        overlap = _name_overlap(keyword, name)
+        if strict and overlap < MIN_NAME_OVERLAP:
+            continue
+        try:
+            lng, lat = (float(x) for x in loc.split(",")[:2])
+        except ValueError:
+            continue
+        return {
+            "lng": lng,
+            "lat": lat,
+            "adcode": str(first.get("adcode") or ""),
+            "geo_level": "POI",
+            "geo_source": "amap_poi",
+            "confidence": 0.8 if overlap >= 0.8 else 0.6,
+            "matched_name": name,
+            "overlap": round(overlap, 2),
+            "raw": first,
+        }
+    return None
 
 
 def geocode(address: str, city: str, key: str = "") -> dict | None:
@@ -206,7 +280,12 @@ LOW_PRECISION_LEVELS = {"区县", "省份", "乡镇", "城市", "开发区", "�
 
 
 def resolve(name: str, city: str, key: str = "") -> dict | None:
-    """地名 → 坐标。先 POI 搜，命中不了再地理编码，都失败返回 None。"""
+    """地名 → 坐标。先 POI 搜（严格校验），命中不了再地理编码，都失败返回 None。
+
+    地理编码对景点名通常更不准（它擅长"XX路XX号"这种地址），
+    而且经常给到"市""区县"级别 —— 那个坐标误差几公里，算出来的公交耗时
+    完全失真。所以地理编码这条只接受比"市/区县"更细的结果。
+    """
     key = key or get_key()
     try:
         hit = poi_search(name, city, key)
@@ -215,9 +294,49 @@ def resolve(name: str, city: str, key: str = "") -> dict | None:
     except AmapError:
         pass
     try:
-        return geocode(name, city, key)
+        geo = geocode(name, city, key)
     except AmapError:
         return None
+    if geo and geo.get("geo_level") in ("市", "省份", "国家"):
+        # 落到市级说明只是把城市中心点给了我们，对景点毫无意义
+        return None
+    return geo
+
+
+def resolve_in_city(name: str, city: str, city_center: tuple[float, float],
+                    max_km: float = 60.0, key: str = "") -> dict | None:
+    """带距离校验的定位：结果离城市中心太远就当成没找到。
+
+    实测的坑：查「黑龙潭古建筑群」，poi_search 严格校验能过
+    （名字重合度够），但返回的是云南华坪县的「黑龙潭」——
+    离丽江 120 公里。同名的水库、山、寺庙在全国太常见，
+    光看名字重合度挡不住，还得看它是不是在本市范围内。
+
+    但这条校验会误伤**真的在远郊的景点**：昆明轿子雪山离市区 112km、
+    青岛的一些县级市景区离市区 60km+，这些是真的。所以：
+      · 名字重合度极高（>=0.9，基本是精确同名）时放宽距离限制
+      · 只在"名字只是部分像"时才严格卡距离
+    """
+    hit = resolve(name, city, key)
+    if not hit:
+        return None
+    d = haversine_km(hit["lng"], hit["lat"], city_center[0], city_center[1])
+    # 精确同名 → 信任它，但给一个很宽的上限（直辖市/大市跨度能到 200km）
+    if hit.get("overlap", 0) >= 0.9:
+        return hit if d <= max_km * 3.5 else None
+    return hit if d <= max_km else None
+
+
+def haversine_km(lng1: float, lat1: float, lng2: float, lat2: float) -> float:
+    """两点间大圆距离（公里）。"""
+    import math
+
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dl = math.radians(lng2 - lng1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
 
 
 # ---------------------------------------------------------------- 公交算路
