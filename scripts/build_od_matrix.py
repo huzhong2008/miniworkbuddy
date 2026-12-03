@@ -143,6 +143,8 @@ def run_taxi_city(con, city: str, period: str, args, budget: list[int]) -> tuple
     started = time.time()
     reqs = 0
     truncated = False
+    # 计价只在灌数据时做一次，结果一并入库。查询时直接读，不再折算。
+    taxed = 0
 
     for j, origins in need.items():
         dest_id, dlng, dlat = pts[j]
@@ -164,12 +166,19 @@ def run_taxi_city(con, city: str, period: str, args, budget: list[int]) -> tuple
                 lo, hi = (oid, dest_id) if oid < dest_id else (dest_id, oid)
                 hit = res.get(local_i)
                 if hit:
+                    priced = transit_db.taxi_fare(city, hit["distance_m"])
                     con.execute(
                         "INSERT OR REPLACE INTO taxi_matrix(origin_id,dest_id,period,"
-                        "status,duration_s,distance_m,fetched_at) VALUES (?,?,?,?,?,?,?)",
-                        (lo, hi, period, "ok", hit["duration_s"], hit["distance_m"], now),
+                        "status,duration_s,distance_m,fare_yuan,fare_detail,fetched_at) "
+                        "VALUES (?,?,?,?,?,?,?,?,?)",
+                        (lo, hi, period, "ok", hit["duration_s"], hit["distance_m"],
+                         priced["fare"] if priced else None,
+                         priced["detail"] if priced else "",
+                         now),
                     )
                     ok += 1
+                    if priced:
+                        taxed += 1
                 else:
                     # 没返回：可能是无路可达，也可能是这批里个别点失败。
                     # 记成 no_route（有效结论），不写成 error 免得反复重试。
@@ -191,6 +200,11 @@ def run_taxi_city(con, city: str, period: str, args, budget: list[int]) -> tuple
     con.commit()
     print(f"  {city} 打车完成：ok {ok}，无结果 {err}，请求 {reqs} 次，"
           f"耗时 {(time.time()-started)/60:.1f} 分钟")
+    if ok and not taxed:
+        print(f"  !! {city} 没有收录出租车计价表，这一批只存了时长和距离、没存费用。"
+              f"\n     补 data/taxi_rates.csv 后重跑即可补上费用（--mode taxi --reset）。")
+    elif taxed < ok:
+        print(f"  （其中 {ok - taxed} 对因缺计价表或距离为 0 没有费用）")
     return ok, err, truncated
 
 

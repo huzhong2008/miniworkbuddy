@@ -178,21 +178,18 @@ def _real_transfer_cached(city: str, name_a: str, name_b: str) -> tuple:
         return ()
 
     return (
+        res.get("period") or "",
+        res.get("measured_at") or "",
+        transit_ok,
         res.get("duration_min") or 0.0,
         res.get("fare_yuan"),
         res.get("transfers"),
-        res.get("period") or "",
-        res.get("measured_at") or "",
-        bool(res.get("approx")),
         res.get("walk_m"),
-        transit_ok,
         taxi.get("duration_min"),
         taxi.get("distance_km"),
         taxi.get("fare_yuan"),
-        taxi.get("measured_at") or "",
-        bool(taxi.get("approx")),
         taxi.get("fare_detail") or "",
-        taxi.get("city_rated"),
+        taxi.get("measured_at") or "",
     )
 
 
@@ -206,8 +203,8 @@ def _real_transfer(a: dict, b: dict) -> dict | None:
     data = _real_transfer_cached(city, name_a, name_b)
     if not data:
         return None
-    (minutes, fare, transfers, period, measured_at, approx, walk_m,
-     transit_ok, t_min, t_km, t_fare, t_at, t_approx, t_detail, t_rated) = data
+    (period, measured_at, transit_ok, minutes, fare, transfers, walk_m,
+     t_min, t_km, t_fare, t_detail, t_at) = data
 
     out: dict = {"period": period, "measured_at": measured_at}
     if transit_ok:
@@ -216,7 +213,6 @@ def _real_transfer(a: dict, b: dict) -> dict | None:
             "fare": fare,
             "transfers": transfers,
             "measured_at": measured_at,
-            "approx": approx,
             "walk_m": walk_m,
         }
     if t_min is not None:
@@ -225,9 +221,7 @@ def _real_transfer(a: dict, b: dict) -> dict | None:
             "km": t_km,
             "fare": t_fare,
             "measured_at": t_at,
-            "approx": t_approx,
             "detail": t_detail,
-            "rated": t_rated,
         }
     return out if out.get("transit") or out.get("taxi") else None
 
@@ -2665,8 +2659,8 @@ class QueryTransit(Tool):
                 bits.append(f"{taxi['distance_km']:.1f} 公里")
             if taxi.get("fare_yuan") is not None:
                 bits.append(f"约 {taxi['fare_yuan']:.0f} 元")
-            elif not taxi.get("city_rated"):
-                bits.append("费用未估算（该城市未收录计价表）")
+            else:
+                bits.append("费用未收录（该城市缺计价表）")
             lines.append("  打车：" + "，".join(bits))
             if taxi.get("fare_detail"):
                 lines.append(f"        计价：{taxi['fare_detail']}")
@@ -2678,10 +2672,6 @@ class QueryTransit(Tool):
             lines.append("  （公交数据尚未覆盖这一对，只有打车数据）")
 
         warn = []
-        if has_transit and res.get("approx"):
-            warn.append("公交是按反方向的数据推算的（只存单向，可能有偏差）")
-        if has_taxi and taxi.get("approx"):
-            warn.append("打车是按反方向的数据推算的")
         if res.get("match") and any(v in ("fuzzy", "alias") for v in res["match"].values()):
             warn.append("地名是模糊匹配到的，请确认是不是你要的地点")
 

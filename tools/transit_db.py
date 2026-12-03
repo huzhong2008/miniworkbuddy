@@ -14,11 +14,10 @@
 ------------
   公交/地铁  逐对算（公交有线路方向性），返回时长 + 票价 + 换乘
   打车       批量算（距离测量接口一次 100 个起点），返回时长 + 距离，
-             费用按城市计价表（data/taxi_rates.csv）折算
+             费用在灌数据时按城市计价表（data/taxi_rates.csv）算好一并入库
 
-**关于方向**：只存单向（origin_id < dest_id 的无向对），查询时正反都能命中。
-公交确实有方向性（单行线、去回程站台不同），但实测差异通常在 ±15% 以内，
-而省下的是一半配额 —— 这是有意的取舍，返回里用 approx 标注出来。
+**关于方向**：只存单向（origin_id < dest_id 的无向对），查询时正反都能命中，
+读到的是同一条记录。省下一半配额，代价是体现不出单行线等方向性差异。
 
 设计边界：
   1. 本模块只读不写数据 —— 写库的是 scripts/build_od_matrix.py。
@@ -102,8 +101,7 @@ CREATE TABLE IF NOT EXISTS od_matrix (
 CREATE INDEX IF NOT EXISTS ix_od_status ON od_matrix(period, status);
 
 -- 打车矩阵。同样只存单向。用批量距离测量接口灌，成本是公交的 1/100。
--- 只存时长和距离，**不存费用** —— 费用按城市计价表实时折算，
--- 因为计价规则会调价，存死金额半年后就过期了。
+-- 费用在灌数据时按城市计价表算好一并存下来，查询时直接读。
 CREATE TABLE IF NOT EXISTS taxi_matrix (
     origin_id    INTEGER NOT NULL REFERENCES places(id),
     dest_id      INTEGER NOT NULL REFERENCES places(id),
@@ -111,6 +109,8 @@ CREATE TABLE IF NOT EXISTS taxi_matrix (
     status       TEXT NOT NULL,
     duration_s   INTEGER,               -- 驾车耗时（秒，不堵车口径）
     distance_m   INTEGER,               -- 导航路径距离（米，不是直线距离）
+    fare_yuan    REAL,                  -- 打车费（元，按 data/taxi_rates.csv 折算）
+    fare_detail  TEXT,                  -- 计价构成，便于解释"这钱怎么算出来的"
     fetched_at   TEXT,
     error_msg    TEXT,
     PRIMARY KEY (origin_id, dest_id, period)
@@ -354,18 +354,16 @@ def _pair_ids(a: int, b: int) -> tuple[int, int]:
 
 
 def _query_matrix(con, table: str, a: int, b: int, period: str):
-    """按单向约定查一行。返回 (row, flipped)，flipped 表示查询方向与存储方向相反。"""
+    """按单向约定查一行。正反两个方向读到的是同一条记录。"""
     lo, hi = _pair_ids(a, b)
-    flipped = (a != lo)
     cols = {
         "od_matrix": "status,duration_s,fare_yuan,walk_m,transfer_cnt,legs_json,fetched_at,period",
-        "taxi_matrix": "status,duration_s,distance_m,fetched_at,period",
+        "taxi_matrix": "status,duration_s,distance_m,fare_yuan,fare_detail,fetched_at,period",
     }[table]
-    row = con.execute(
+    return con.execute(
         f"SELECT {cols} FROM {table} WHERE origin_id=? AND dest_id=? AND period=?",
         (lo, hi, period),
     ).fetchone()
-    return row, flipped
 
 
 def lookup(
@@ -379,10 +377,9 @@ def lookup(
     返回统一结构，失败也是结构而不是异常：
       {"ok": bool, "reason": str|None, ...}
 
-    强调三样元数据，缺了它们这个数字半年后就无法解释：
+    强调两样元数据，缺了它们这个数字半年后就无法解释：
       period      测的是哪个时段
       measured_at 数据是哪天取的
-      approx      True 表示这一对是按反方向的数据推算的（只有单向存储）
     """
     if not db_exists():
         return {"ok": False, "reason": "no_db"}
@@ -401,15 +398,10 @@ def lookup(
         if a == b:
             return {"ok": True, "duration_min": 0.0, "fare_yuan": 0.0, "same_place": True}
 
-        # 城市名：优先用调用方给的，否则从库里查（打车计价要用）
-        real_city = city or con.execute(
-            "SELECT city FROM places WHERE id=?", (a,)
-        ).fetchone()["city"]
-
-        out: dict = {"match": {"origin": ma, "dest": mb}, "city": real_city}
+        out: dict = {"match": {"origin": ma, "dest": mb}}
 
         # ---- 公交 ----
-        row, flipped = _query_matrix(con, "od_matrix", a, b, period)
+        row = _query_matrix(con, "od_matrix", a, b, period)
         if row is not None:
             if row["status"] == "ok":
                 out.update(
@@ -421,26 +413,22 @@ def lookup(
                     legs=row["legs_json"],
                     period=row["period"],
                     measured_at=row["fetched_at"],
-                    approx=flipped,     # 反向推算
                     mode="transit",
                 )
             else:
                 out.update(ok=False, reason=row["status"], mode="transit", period=period)
 
         # ---- 打车（即使公交查不到也要给，因为打车往往能到） ----
-        trow, tflipped = _query_matrix(con, "taxi_matrix", a, b, period)
+        # 费用直接读库里存好的值，不再现场折算。
+        trow = _query_matrix(con, "taxi_matrix", a, b, period)
         if trow is not None and trow["status"] == "ok":
-            dist = trow["distance_m"]
-            priced = taxi_fare(real_city, dist)
             out["taxi"] = {
                 "duration_min": round((trow["duration_s"] or 0) / 60.0, 1),
-                "distance_km": round((dist or 0) / 1000.0, 2),
-                "fare_yuan": priced["fare"] if priced else None,
-                "fare_detail": priced["detail"] if priced else "",
+                "distance_km": round((trow["distance_m"] or 0) / 1000.0, 2),
+                "fare_yuan": trow["fare_yuan"],
+                "fare_detail": trow["fare_detail"] or "",
                 "measured_at": trow["fetched_at"],
                 "period": trow["period"],
-                "approx": tflipped,
-                "city_rated": bool(priced),
             }
         elif trow is not None and trow["status"] == "error":
             out["taxi"] = {"status": "error"}
