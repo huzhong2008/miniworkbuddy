@@ -258,11 +258,46 @@ def transit(origin: tuple[float, float], dest: tuple[float, float], citycode: st
         return {"status": "no_route"}
 
     packed = [_pack(t) for t in transits]
-    best = min(packed, key=lambda x: x["duration_s"] or 10 ** 9)
+    # 高德会在公交方案里塞「打车接驳」段（起点步行不到站、或终点在景区深处
+    # 时，用 taxi 补齐）。这类方案的 transit_fee 含车费，实测 604/1740 对
+    # 都是这样，票价能到 27~30 元 —— 当成公交票价存进库就是错的。
+    # 所以只保留纯公交方案；一条都没有才算真的没有公交方案。
+    pure = [p for p in packed if not p.get("has_taxi")]
+    if not pure:
+        return {"status": "no_route", "reason": "taxi_only_transit"}
+    best = min(pure, key=lambda x: x["duration_s"] or 10 ** 9)
     out = dict(best)
     out["status"] = "ok"
-    out["alt_json"] = json.dumps(packed[1:3], ensure_ascii=False)
+    # 步行占比过高说明这不是一个实用的公交方案（高德会给远郊组合返回
+    # "公交 + 步行十几公里"的方案）。数据留着，但标出来，别让下游当成正常选择。
+    walk = out.get("walk_m") or 0
+    dist = out.get("distance_m") or 0
+    out["walk_heavy"] = walk > WALK_HEAVY_M or (dist and walk / dist > WALK_HEAVY_RATIO)
+    # 备选也只用纯公交的
+    out["alt_json"] = json.dumps(
+        [p for p in pure if p is not best][:2], ensure_ascii=False)
     return out
+
+
+# 高德的 bus 段里其实同时装着公交和地铁 —— 地铁线路名形如
+# "地铁1号线(湘湖--萧山国际机场)"。只按 seg.rail 判断会漏掉全部地铁
+# （实测杭州 1740 对方案里一段地铁都没识别出来）。
+#
+# 但**不能用子串匹配**：公交线路名里常带"(地铁A1口)"这种站名后缀，
+# 例如 "7路(城站火车站(地铁A1口)--灵隐公交总站)" 是普通公交，
+# 含"地铁"两个字不代表它是地铁。必须看线路名的**开头**。
+METRO_PREFIXES = ("地铁", "轨道交通", "轻轨", "磁浮", "磁悬浮", "有轨电车", "APM")
+
+# 步行超过这个量，方案实际上不可用：高德对远郊组合会返回
+# "坐几站公交 + 再步行十几公里"的方案。实测杭州这类有 102 对（5.9%）。
+WALK_HEAVY_M = 3000
+WALK_HEAVY_RATIO = 0.35
+
+
+def _is_metro(line_name: str) -> bool:
+    """线路名是否以地铁/轨交开头。只认开头，不认包含。"""
+    name = str(line_name or "").strip()
+    return bool(name) and name.startswith(METRO_PREFIXES)
 
 
 def _pack(t: dict) -> dict:
@@ -280,14 +315,14 @@ def _pack(t: dict) -> dict:
         geton = getoff = ""
         kind = ""
         if bus:
-            kind = "bus"
             lines = bus.get("buslines") or []
             if lines:
                 line = str(lines[0].get("name") or "")
                 geton = str((lines[0].get("departure_stop") or {}).get("name") or "")
                 getoff = str((lines[0].get("arrival_stop") or {}).get("name") or "")
+            kind = "metro" if _is_metro(line) else "bus"
         elif rail:
-            kind = "rail"
+            kind = "metro"
             line = str(rail.get("name") or "")
             geton = str((rail.get("departure_stop") or {}).get("name") or "")
             getoff = str((rail.get("arrival_stop") or {}).get("name") or "")
@@ -308,14 +343,18 @@ def _pack(t: dict) -> dict:
         )
 
     # 换乘次数 = 乘车段数 - 1（纯步行方案记为 0）
-    rides = sum(1 for s in legs if s["kind"] in ("bus", "rail"))
+    rides = sum(1 for s in legs if s["kind"] in ("bus", "metro"))
     transfers = max(rides - 1, 0)
+    metro_rides = sum(1 for s in legs if s["kind"] == "metro")
+    has_taxi = any(s["kind"] == "taxi" for s in legs)
     return {
         "duration_s": duration,
         "fare_yuan": float(fee) if fee not in (None, "", []) else None,
         "walk_m": int(t.get("walking_distance") or 0),
         "distance_m": int(t.get("distance") or 0),
         "transfer_cnt": transfers,
+        "metro_cnt": metro_rides,
+        "has_taxi": has_taxi,
         "legs": legs,
     }
 

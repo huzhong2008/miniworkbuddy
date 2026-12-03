@@ -229,6 +229,7 @@ def run_transit_city(con, city: str, period: str, args, budget: list[int]) -> tu
 
     limiter = amap_client.RateLimiter(qps=args.qps)
     ok = no_route = err = 0
+    metro = heavy = 0
     started = time.time()
     truncated = False
     coords: dict[int, tuple[float, float]] = {}
@@ -255,14 +256,21 @@ def run_transit_city(con, city: str, period: str, args, budget: list[int]) -> tu
         if res["status"] == "ok":
             con.execute(
                 "INSERT OR REPLACE INTO od_matrix(origin_id,dest_id,period,status,"
-                "duration_s,fare_yuan,walk_m,distance_m,transfer_cnt,legs_json,"
-                "alt_json,api,fetched_at,error_msg) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "duration_s,fare_yuan,walk_m,distance_m,transfer_cnt,metro_cnt,"
+                "walk_heavy,legs_json,alt_json,api,fetched_at,error_msg) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (a, b, period, "ok", res["duration_s"], res["fare_yuan"],
                  res["walk_m"], res["distance_m"], res["transfer_cnt"],
+                 res.get("metro_cnt") or 0,
+                 1 if res.get("walk_heavy") else 0,
                  json.dumps(res["legs"], ensure_ascii=False), res.get("alt_json"),
                  "amap_v5", now, None),
             )
             ok += 1
+            if res.get("metro_cnt"):
+                metro += 1
+            if res.get("walk_heavy"):
+                heavy += 1
         elif res["status"] == "no_route":
             con.execute(
                 "INSERT OR REPLACE INTO od_matrix(origin_id,dest_id,period,status,"
@@ -296,6 +304,9 @@ def run_transit_city(con, city: str, period: str, args, budget: list[int]) -> tu
     con.commit()
     print(f"  {city} 公交完成：ok {ok}，无方案 {no_route}，错误 {err}，"
           f"耗时 {(time.time()-started)/60:.1f} 分钟")
+    if ok:
+        print(f"    其中含地铁 {metro} 对（{metro/ok*100:.0f}%），"
+              f"步行过多不实用 {heavy} 对（{heavy/ok*100:.0f}%）")
     return ok, no_route, err, truncated
 
 

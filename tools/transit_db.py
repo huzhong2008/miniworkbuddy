@@ -88,9 +88,11 @@ CREATE TABLE IF NOT EXISTS od_matrix (
     status       TEXT NOT NULL,
     duration_s   INTEGER,               -- 总耗时（秒，已含候车与换乘步行）
     fare_yuan    REAL,                  -- 总票价（元，仅公共交通票款）
-    walk_m       INTEGER,
+    walk_m       INTEGER,               -- 含步行距离（米）
     distance_m   INTEGER,
-    transfer_cnt INTEGER,
+    transfer_cnt INTEGER,               -- 换乘次数
+    metro_cnt    INTEGER,               -- 地铁段数（0 = 纯公交）
+    walk_heavy   INTEGER,               -- 1 = 步行过多，方案不实用
     legs_json    TEXT,                  -- 换乘摘要
     alt_json     TEXT,                  -- 备选方案
     api          TEXT,
@@ -146,7 +148,38 @@ def connect(readonly: bool = True) -> sqlite3.Connection:
 
 def ensure_schema(con: sqlite3.Connection) -> None:
     con.executescript(_SCHEMA)
+    _migrate(con)
     con.commit()
+
+
+# 后加的列：CREATE TABLE IF NOT EXISTS 对已存在的表不会补列，
+# 所以这里做一次轻量迁移，老库不用删了重灌。
+_ADDED_COLUMNS = {
+    "od_matrix": [
+        ("metro_cnt", "INTEGER"),
+        ("walk_heavy", "INTEGER"),
+    ],
+    "taxi_matrix": [
+        ("fare_yuan", "REAL"),
+        ("fare_detail", "TEXT"),
+    ],
+}
+
+
+def _migrate(con: sqlite3.Connection) -> None:
+    for table, cols in _ADDED_COLUMNS.items():
+        try:
+            have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+        except sqlite3.Error:
+            continue
+        if not have:
+            continue
+        for name, decl in cols:
+            if name not in have:
+                try:
+                    con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+                except sqlite3.Error:
+                    pass
 
 
 def set_meta(con: sqlite3.Connection, key: str, value: str) -> None:
@@ -254,17 +287,25 @@ def taxi_fare(city: str, distance_m: float, hour: int | None = None) -> dict | N
     if not r or distance_m is None:
         return None
     km = max(distance_m, 0) / 1000.0
+    # 不足 100 米视作同一地点（同名景点的不同入口、博物馆本院与分馆等），
+    # 这种"距离"实际是坐标重合，按起步价收费没有意义。
+    if km < 0.1:
+        return {"fare": 0.0, "km": round(km, 2), "detail": "距离过近（<100 米），视作同一地点"}
     base_km = r["base_km"] or 3.0
     fare = r["base"]
     span = max(km - base_km, 0)
 
+    normal_km = long_km_part = 0.0
     if span > 0:
         long_km = r["long_km"]
         if long_km and km > long_km:
             # 长途起算点之前按普通单价，超出部分按长途单价
-            fare += max(long_km - base_km, 0) * r["per_km"]
-            fare += (km - long_km) * (r["long_per_km"] or r["per_km"])
+            normal_km = max(long_km - base_km, 0)
+            long_km_part = km - long_km
+            fare += normal_km * r["per_km"]
+            fare += long_km_part * (r["long_per_km"] or r["per_km"])
         else:
+            normal_km = span
             fare += span * r["per_km"]
 
     # 夜间上浮：跨零点的时段（如 22:00–06:00）要特殊判断
@@ -278,15 +319,21 @@ def taxi_fare(city: str, distance_m: float, hour: int | None = None) -> dict | N
             night = f" + 夜间上浮 {r['night_ratio'] * 100:.0f}%（{delta:.1f} 元）"
 
     fare += r["fuel"]
+
+    # 计价明细要能对上总价：长途段单独列出来，否则"14.7km 里程"看着像按一个单价算的
+    parts = [f"起步 {r['base']:.0f} 元/{base_km:.1f}km"]
+    if normal_km:
+        parts.append(f"{normal_km:.1f}km×{r['per_km']:.2f}")
+    if long_km_part:
+        parts.append(f"长途 {long_km_part:.1f}km×{r['long_per_km'] or r['per_km']:.2f}")
+    if not span:
+        parts[0] += "（未超起步里程）"
+    if r["fuel"]:
+        parts.append(f"燃油 {r['fuel']:.0f} 元")
     return {
         "fare": round(fare, 1),
         "km": round(km, 2),
-        "detail": (
-            f"起步 {r['base']:.0f} 元/{base_km:.1f}km"
-            + (f" + {span:.1f}km 里程" if span > 0 else "（未超起步里程）")
-            + (f" + 燃油 {r['fuel']:.0f} 元" if r["fuel"] else "")
-            + night
-        ),
+        "detail": " + ".join(parts) + night,
     }
 
 
@@ -357,7 +404,8 @@ def _query_matrix(con, table: str, a: int, b: int, period: str):
     """按单向约定查一行。正反两个方向读到的是同一条记录。"""
     lo, hi = _pair_ids(a, b)
     cols = {
-        "od_matrix": "status,duration_s,fare_yuan,walk_m,transfer_cnt,legs_json,fetched_at,period",
+        "od_matrix": "status,duration_s,fare_yuan,walk_m,transfer_cnt,metro_cnt,"
+                     "walk_heavy,legs_json,fetched_at,period",
         "taxi_matrix": "status,duration_s,distance_m,fare_yuan,fare_detail,fetched_at,period",
     }[table]
     return con.execute(
@@ -410,6 +458,8 @@ def lookup(
                     fare_yuan=row["fare_yuan"],
                     walk_m=row["walk_m"],
                     transfers=row["transfer_cnt"],
+                    metro_cnt=row["metro_cnt"] or 0,
+                    walk_heavy=bool(row["walk_heavy"]),
                     legs=row["legs_json"],
                     period=row["period"],
                     measured_at=row["fetched_at"],

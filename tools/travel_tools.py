@@ -226,6 +226,49 @@ def _real_transfer(a: dict, b: dict) -> dict | None:
     return out if out.get("transit") or out.get("taxi") else None
 
 
+def _legs_brief(legs_json, max_legs: int = 4) -> str:
+    """把 legs 的 JSON 变成人能读的一句换乘说明。
+
+    存进库的 legs_json 形如
+      [{"kind":"metro","line":"地铁1号线(...)","geton":"龙翔桥","getoff":"武林广场"}]
+    直接把它抛给用户就是一堆 JSON —— 实测很难看，所以在这里转成
+      「地铁1号线 龙翔桥→武林广场 → 地铁3号线 武林广场→西溪湿地南」
+    步行段不单列（总步行距离已经在外面报过了）。
+    """
+    if not legs_json:
+        return ""
+    try:
+        legs = json.loads(legs_json) if isinstance(legs_json, str) else legs_json
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(legs, list):
+        return ""
+
+    parts = []
+    for leg in legs:
+        if not isinstance(leg, dict):
+            continue
+        kind = leg.get("kind")
+        if kind not in ("bus", "metro", "rail"):
+            continue
+        line = str(leg.get("line") or "").strip()
+        got = str(leg.get("geton") or "").strip()
+        off = str(leg.get("getoff") or "").strip()
+        # 线路名常带括号补充说明，例如 "地铁1号线(湘湖--萧山国际机场)"，显示时截掉
+        short = line.split("(")[0].split("（")[0].strip() or line
+        # 高德有时把地铁线路名写成公交线路名（"7路(...地铁A1口...)"），
+        # kind 已由线路名判定过，这里补一个明确的方式标识，别让人当成公交
+        if kind in ("metro", "rail") and not short.startswith("地铁"):
+            short = f"地铁·{short}"
+        if got and off:
+            parts.append(f"{short} {got}→{off}")
+        elif short:
+            parts.append(short)
+        if len(parts) >= max_legs:
+            break
+    return " → ".join(parts)
+
+
 def taxi_of(t: dict, default_min: int, default_cost: int) -> tuple[int, int]:
     """安全取打车 (分钟, 元)。
 
@@ -2643,26 +2686,39 @@ class QueryTransit(Tool):
 
         lines = [f"{origin} → {destination}"]
         if has_transit:
-            bits = [f"公交/地铁 {res['duration_min']:.0f} 分钟"]
+            metro_n = res.get("metro_cnt") or 0
+            bits = [f"{res['duration_min']:.0f} 分钟"]
             if res.get("fare_yuan") is not None:
                 bits.append(f"{res['fare_yuan']:.1f} 元")
             else:
                 bits.append("票价未知")
             bits.append(f"换乘 {res['transfers']} 次" if res.get("transfers") else "可直达")
+            if metro_n:
+                bits.append("可坐地铁" if not res.get("transfers") else f"含 {metro_n} 段地铁")
             lines.append("  公交：" + "，".join(bits))
+            # 换乘明细：只列乘车段，步行段合起来报一个总数就够了
+            detail = _legs_brief(res.get("legs"))
+            if detail:
+                lines.append(f"        路线：{detail}")
             if res.get("walk_m"):
                 lines.append(f"        含步行 {res['walk_m']} 米")
+            if res.get("walk_heavy"):
+                lines.append("        ⚠ 该方案步行过多，实际不太可行，建议改打车")
 
         if has_taxi:
+            km = taxi.get("distance_km") or 0
             bits = [f"{taxi['duration_min']:.0f} 分钟"]
             if taxi.get("distance_km") is not None:
-                bits.append(f"{taxi['distance_km']:.1f} 公里")
+                bits.append(f"{km:.1f} 公里")
             if taxi.get("fare_yuan") is not None:
                 bits.append(f"约 {taxi['fare_yuan']:.0f} 元")
             else:
                 bits.append("费用未收录（该城市缺计价表）")
             lines.append("  打车：" + "，".join(bits))
-            if taxi.get("fare_detail"):
+            if km and km < 1.5:
+                # 1.5 公里内走路十几分钟就到，还收起步价，不划算
+                lines.append("        （距离很近，走路可能更快，打车主要付起步价）")
+            elif taxi.get("fare_detail"):
                 lines.append(f"        计价：{taxi['fare_detail']}")
 
         # 只有打车没有公交时，说明公交这条线没数据，要讲清楚
@@ -2678,8 +2734,6 @@ class QueryTransit(Tool):
         period = res.get("period") or taxi.get("period") or transit_db.DEFAULT_PERIOD
         at = res.get("measured_at") or taxi.get("measured_at") or "未知时间"
         lines.append(f"  数据口径：{period} 时段（平峰），取自 {at} 的高德算路结果。")
-        if res.get("legs") and res["legs"] != "[]" and has_transit:
-            lines.append(f"  换乘摘要：{res['legs']}")
         if warn:
             lines.append("  注意：" + "；".join(warn))
         return "\n".join(lines)
@@ -2702,8 +2756,8 @@ class QueryTransit(Tool):
             )
         if reason == "no_route":
             return (
-                f"[提示] 「{origin} → {destination}」没有可用的公共交通方案，"
-                "打车数据也还没有，建议改用自驾。"
+                f"[提示] 「{origin} → {destination}」没有纯公共交通方案。\n"
+                "通常是因为两地太近（走路就到，不用坐车），或位置偏远没有公交覆盖。"
             )
         if reason == "error":
             return (
