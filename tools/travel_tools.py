@@ -21,6 +21,7 @@ import urllib.parse
 import urllib.request
 from collections import defaultdict
 from datetime import date as _date, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 
 from .base import Tool
@@ -153,15 +154,102 @@ def _split_tags(text: str) -> list[str]:
     return [t.strip() for t in str(text).replace("|", ",").replace("、", ",").split(",") if t.strip()]
 
 
-def estimate_transfer(a: dict, b: dict) -> dict:
-    """估算两个景点之间的交通方式、耗时与费用（按一次打车 / 一张地铁票算）。
+@lru_cache(maxsize=4096)
+def _real_transfer_cached(city: str, name_a: str, name_b: str) -> tuple:
+    """查离线 OD 库（带缓存）。返回可哈希的元组，查不到返回空元组。
 
-    没有景点级经纬度，所以用"是否同区"作为距离代理：
-      同区 → 步行或短途打车
-      跨区 → 地铁或打车
-    这是有意的简化：数据规模不值得为每个景点维护坐标。
+    单独抽出来是为了能用 lru_cache —— 同一天行程里同一对景点会被反复问到
+    （画图、算预算、渲染表格各来一次），没必要查三遍。
     """
+    try:
+        from . import transit_db
+
+        res = transit_db.lookup(name_a, name_b, city=city)
+    except Exception:
+        # 库坏了、依赖缺失……都不该让行程规划挂掉
+        return ()
+    if not res.get("ok"):
+        return ()
+    return (
+        res.get("duration_min") or 0.0,
+        res.get("fare_yuan"),
+        res.get("transfers"),
+        res.get("period") or "",
+        res.get("measured_at") or "",
+        bool(res.get("approx")),
+        res.get("walk_m"),
+    )
+
+
+def _real_transfer(a: dict, b: dict) -> dict | None:
+    """两个景点之间的真实公交耗时与票价。查不到返回 None（由调用方降级）。"""
+    city = (a.get("城市") or b.get("城市") or "").strip()
+    name_a = (a.get("名称") or "").strip()
+    name_b = (b.get("名称") or "").strip()
+    if not city or not name_a or not name_b:
+        return None
+    data = _real_transfer_cached(city, name_a, name_b)
+    if not data:
+        return None
+    minutes, fare, transfers, period, measured_at, approx, walk_m = data
+    if not minutes:
+        return None
+    return {
+        "minutes": float(minutes),
+        "fare": fare,
+        "transfers": transfers,
+        "period": period,
+        "measured_at": measured_at,
+        "approx": approx,
+        "walk_m": walk_m,
+    }
+
+
+def estimate_transfer(a: dict, b: dict) -> dict:
+    """估算两个景点之间的交通方式、耗时与费用。
+
+    优先查 data/transit_od.db 里的**真实公交数据**（高德算路一次、离线查表），
+    查不到才退回按「区域」判断的启发式估算。
+
+    为什么以前是启发式：spots.csv 原本没有经纬度，只能用"是否同区"当距离代理。
+    但这个代理很糟 —— 1766 条里 1112 条的「区域」都是笼统的"市区"，
+    等于全城景点互相之间都被判成"同区"，转移时间系统性偏乐观。
+
+    返回结构保持稳定（walk / metro / taxi 三档都在），额外多两个字段：
+      source  "real" 表示 metro 那一档是真实数据，"heuristic" 表示是估算
+      real    真实明细（时段、取数时间、是否反向近似），估算时为 None
+    """
+    real = _real_transfer(a, b)
     same_area = a["区域"].strip() == b["区域"].strip()
+
+    if real:
+        minutes = real["minutes"]
+        fare = real["fare"]
+        rides = real["transfers"] or 0
+        # 打车时间按真实公交耗时折一下：直达的公交打车能快些，多次换乘的更快
+        taxi_min = max(6, round(minutes * (0.45 if rides >= 2 else 0.62)))
+        taxi_fee = max(12, round(taxi_min * 2.2))
+        note_bits = [f"公交/地铁约 {minutes:.0f} 分钟"]
+        if fare is not None:
+            note_bits.append(f"{fare:.1f} 元")
+        if rides:
+            note_bits.append(f"换乘 {rides} 次")
+        else:
+            note_bits.append("直达")
+        note = "，".join(note_bits)
+        if real["approx"]:
+            note += "（反向推算）"
+        return {
+            "same_area": same_area,
+            "walk": 12 if same_area and minutes <= 20 else None,
+            "metro": (round(minutes), fare if fare is not None else 0),
+            "taxi": (taxi_min, taxi_fee),
+            "note": note,
+            "source": "real",
+            "real": real,
+        }
+
+    # 降级：启发式估算（库里没有这一对，或库还没建）
     if same_area:
         return {
             "same_area": True,
@@ -169,6 +257,8 @@ def estimate_transfer(a: dict, b: dict) -> dict:
             "metro": (18, 3),
             "taxi": (10, 15),
             "note": "同区，步行可达或短途打车",
+            "source": "heuristic",
+            "real": None,
         }
     return {
         "same_area": False,
@@ -176,6 +266,8 @@ def estimate_transfer(a: dict, b: dict) -> dict:
         "metro": (35, 5),
         "taxi": (25, 35),
         "note": "跨区，建议地铁或打车",
+        "source": "heuristic",
+        "real": None,
     }
 
 
@@ -2441,3 +2533,106 @@ class BudgetChart(Tool):
             f"已生成预算环形图：{out}（合计 {total:.0f} 元，"
             f"占比最高：{top[0]} {top[1]:.0f} 元）"
         )
+
+
+class QueryTransit(Tool):
+    name = "query_transit"
+    description = (
+        "查两个地点之间的真实市内公共交通耗时与票价（地铁/公交），数据来自离线预计算的"
+        "高德算路结果，查表不联网、秒回。适用于用户问「从A到B要多久/多少钱」「这两个地方远不远」"
+        "「住哪附近方便」这类问题，也可用于核对行程里的景点间转移是否合理。"
+        "只能查同一个城市内的两个地点；跨城交通请用 compare_transport。"
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "origin": {"type": "string", "description": "出发地点名称，例如 西湖、灵隐寺"},
+            "destination": {"type": "string", "description": "目的地地点名称，例如 雷峰塔"},
+            "city": {
+                "type": "string",
+                "description": "两个地点所在的城市名，例如 杭州。同城查询时强烈建议填写，"
+                               "避免「人民广场」这类全国重名的地点串城。",
+            },
+        },
+        "required": ["origin", "destination"],
+    }
+
+    def run(self, origin: str, destination: str, city: str = "") -> str:
+        from . import transit_db
+
+        origin = str(origin or "").strip()
+        destination = str(destination or "").strip()
+        city = str(city or "").strip()
+        if not origin or not destination:
+            raise ValueError("出发地和目的地都不能为空")
+
+        if not transit_db.db_exists():
+            return (
+                "[提示] 还没有市内交通过数据库，暂时无法查询真实耗时。\n"
+                "数据是一次性预计算出来的，需要先运行：\n"
+                "  1) python scripts/geocode_spots.py      （景点名 → 坐标）\n"
+                "  2) python scripts/build_od_matrix.py --city <城市>   （算 OD 矩阵）\n"
+                "在此之前，行程里的景点间转移按「同区/跨区」粗略估算，精确度较低。"
+            )
+
+        res = transit_db.lookup(origin, destination, city=city)
+
+        if res.get("ok"):
+            minutes = res["duration_min"]
+            fare = res.get("fare_yuan")
+            if res.get("same_place"):
+                return f"{origin} 和 {destination} 是同一个地点，无需交通。"
+            bits = [f"{origin} → {destination}：市内公共交通约 {minutes:.0f} 分钟"]
+            if fare is not None:
+                bits.append(f"票价约 {fare:.1f} 元")
+            else:
+                bits.append("票价未知")
+            if res.get("transfers"):
+                bits.append(f"换乘 {res['transfers']} 次")
+            else:
+                bits.append("可直达")
+            head = "，".join(bits)
+
+            warn = []
+            if res.get("approx"):
+                warn.append("库里没有这一对的正向记录，是用反向数据近似（公交有方向性，可能有偏差）")
+            if res.get("match") and any(
+                v in ("fuzzy", "alias") for v in res["match"].values()
+            ):
+                warn.append("地名是模糊匹配到的，请确认是不是你要的地点")
+
+            tail = [
+                "",
+                f"数据口径：{res.get('period', '')} 时段，取自 {res.get('measured_at', '未知时间')} 的高德算路结果。",
+            ]
+            if res.get("legs") and res["legs"] != "[]":
+                tail.append(f"换乘摘要：{res['legs']}")
+            if warn:
+                tail.append("注意：" + "；".join(warn))
+            return head + "\n".join(tail)
+
+        reason = res.get("reason")
+        if reason == "unknown_place":
+            which = "、".join(res.get("which") or [origin, destination])
+            return (
+                f"[提示] 库里没有「{which}」这个地点。\n"
+                f"目前库里有的是项目收录的景点（data/spots.csv）。"
+                f"如果这是你自定义的地点，需要先给它做地理编码才能查。"
+            )
+        if reason == "not_computed":
+            return (
+                f"[提示] 「{origin} → {destination}」这一对还没有算过。\n"
+                "预计算是按城市逐个跑的，这个组合可能还没覆盖到。"
+                "可以改用行程里的估算值，或先补跑该城市的数据。"
+            )
+        if reason == "no_route":
+            return (
+                f"[提示] 「{origin} → {destination}」没有可用的公共交通方案，"
+                "建议改用打车或自驾。"
+            )
+        if reason == "error":
+            return (
+                "[提示] 这一对上次取数失败了（网络或配额问题），数据缺失。"
+                "这不是「没有公交」，只是还没取到，可以稍后补跑。"
+            )
+        return f"[提示] 查询失败：{reason}"

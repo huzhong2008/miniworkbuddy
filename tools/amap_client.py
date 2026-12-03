@@ -1,0 +1,329 @@
+# -*- coding: utf-8 -*-
+"""高德 Web 服务 API 的最小客户端 —— 只用来灌离线库，不在运行时调用。
+
+为什么单独一个文件
+------------------
+预计算脚本（geocode_spots.py / build_od_matrix.py）需要联网，
+但运行时（tools/transit_db.py 查询层）**不需要**。把联网代码隔离在这里，
+查询路径就永远不会意外触发网络请求。
+
+关于接口选择（这是整个方案里最容易搞错的地方）
+--------------------------------------------
+公交路径规划必须用 **v5（路径规划 2.0）**，不能用 v3：
+  v3 /v3/direction/transit/integrated  跨城、票价、指定出发时间支持都很弱
+  v5 /v5/direction/transit/integrated  返回 transits[].cost.duration + transit_fee
+v5 的 city1/city2 是**城市 adcode**（如北京 010、杭州 0571），
+不传会直接算不出公交方案。坐标系是 GCJ-02，不能混入 WGS-84。
+
+配额现实（个人认证）
+------------------
+  公交路径规划 5000 次/日，QPS 3；月配额 15 万次。
+  5000 次在 QPS 3 下 28 分钟就跑完了 —— 一天的配额半小时用尽，
+  剩下 23.5 小时只能干等。所以别指望"跑快"，只能想办法"少跑"。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+TRANSIT_API = "https://restapi.amap.com/v5/direction/transit/integrated"
+POI_API = "https://restapi.amap.com/v5/place/text"
+GEO_API = "https://restapi.amap.com/v3/geocode/geo"
+
+# 个人认证 QPS 上限就是 3，超了会被限流。留一点余量。
+DEFAULT_QPS = 2.5
+
+# 这些错误码表示"配额/频率问题，应该稍后重试"，不写进库
+RETRYABLE_INFO = {
+    "CUQPS_HAS_EXCEEDED_THE_LIMIT",
+    "DAILY_QUERY_OVER_LIMIT",
+    "USERKEY_PLAT_NOMATCH",
+    "SERVICE_NOT_AVAILABLE",
+    "UNKNOWN_ERROR",
+}
+
+
+def get_key() -> str:
+    """从环境变量读 Key；也接受项目根目录的 amap_key.txt。
+
+    绝不硬编码 Key（泄露会被盗刷配额）。
+    """
+    key = (os.getenv("AMAP_KEY") or "").strip()
+    if key:
+        return key
+    for name in ("amap_key.txt", ".amap_key"):
+        p = _root() / name
+        if p.exists():
+            v = p.read_text(encoding="utf-8-sig").strip()
+            if v:
+                return v
+    return ""
+
+
+def _root():
+    from pathlib import Path
+
+    return Path(__file__).resolve().parent.parent
+
+
+def have_key() -> bool:
+    return bool(get_key())
+
+
+class AmapError(RuntimeError):
+    """接口返回 status != 1。retryable 决定要不要重试。"""
+
+    def __init__(self, info: str, payload: dict | None = None):
+        super().__init__(info)
+        self.info = info
+        self.retryable = info in RETRYABLE_INFO
+        self.payload = payload or {}
+
+
+def _get(url: str, params: dict, timeout: int = 12) -> dict:
+    """发一次 GET，返回解析后的 JSON。重试由调用方决定。"""
+    qs = urllib.parse.urlencode(params)
+    req = urllib.request.Request(
+        f"{url}?{qs}", headers={"User-Agent": "miniworkbuddy/1.0"}
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise AmapError(f"BAD_JSON: {raw[:120]}") from e
+
+
+def _check(payload: dict) -> dict:
+    if str(payload.get("status")) != "1":
+        info = str(payload.get("info") or "UNKNOWN")
+        raise AmapError(info, payload)
+    return payload
+
+
+def _call_with_retry(url: str, params: dict, retries: int = 3, timeout: int = 12) -> dict:
+    """带退避的重试。只对可重试的错误码退避，参数错就直接抛。"""
+    last: Exception | None = None
+    for attempt in range(retries):
+        try:
+            return _check(_get(url, params, timeout=timeout))
+        except AmapError as e:
+            last = e
+            if not e.retryable:
+                raise
+            if attempt < retries - 1:
+                time.sleep((2 ** attempt) * 1.5 + random.uniform(0, 0.5))
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last = AmapError(f"NETWORK: {e}")
+            if attempt < retries - 1:
+                time.sleep((2 ** attempt) * 1.5 + random.uniform(0, 0.5))
+    raise last if last else AmapError("UNKNOWN")
+
+
+# ---------------------------------------------------------------- 地名 → 坐标
+
+def poi_search(keyword: str, city: str, key: str = "") -> dict | None:
+    """POI 搜索 2.0。"望京SOHO""国贸三期"这类 POI 名最准。
+
+    必须限定 region —— "人民广场""博物馆"全国几十个，不限定必然串。
+    """
+    key = key or get_key()
+    p = {
+        "key": key,
+        "keywords": keyword,
+        "region": city,
+        "citylimit": "true",
+        "page_size": 5,
+        "show_fields": "business",
+    }
+    payload = _call_with_retry(POI_API, p)
+    pois = payload.get("pois") or []
+    if not pois:
+        return None
+    # POI 搜索已按相关度排序，取第一条
+    first = pois[0]
+    loc = str(first.get("location") or "")
+    if "," not in loc:
+        return None
+    lng, lat = (float(x) for x in loc.split(",")[:2])
+    return {
+        "lng": lng,
+        "lat": lat,
+        "adcode": str(first.get("adcode") or ""),
+        "geo_level": "POI",
+        "geo_source": "amap_poi",
+        "confidence": 0.8,
+        "matched_name": first.get("name"),
+        "raw": first,
+    }
+
+
+def geocode(address: str, city: str, key: str = "") -> dict | None:
+    """地理编码 v3。对"XX路XX号"这类结构化地址更准。
+
+    返回的 level 字段很关键：落到「区县」级别意味着坐标误差可能几公里，
+    公交耗时会完全失真，必须挑出来人工复核。
+    """
+    key = key or get_key()
+    p = {"key": key, "address": address, "city": city}
+    payload = _call_with_retry(GEO_API, p)
+    rows = payload.get("geocodes") or []
+    if not rows:
+        return None
+    g = rows[0]
+    loc = str(g.get("location") or "")
+    if "," not in loc:
+        return None
+    lng, lat = (float(x) for x in loc.split(",")[:2])
+    level = str(g.get("level") or "")
+    return {
+        "lng": lng,
+        "lat": lat,
+        "adcode": str(g.get("adcode") or ""),
+        "geo_level": level,
+        "geo_source": "amap_geocode",
+        "confidence": 0.9 if level == "门牌号" else 0.5,
+        "matched_name": g.get("formatted_address"),
+        "raw": g,
+    }
+
+
+# 这些精度等级意味着坐标不可信，必须人工复核
+LOW_PRECISION_LEVELS = {"区县", "省份", "乡镇", "城市", "开发区", "村庄"}
+
+
+def resolve(name: str, city: str, key: str = "") -> dict | None:
+    """地名 → 坐标。先 POI 搜，命中不了再地理编码，都失败返回 None。"""
+    key = key or get_key()
+    try:
+        hit = poi_search(name, city, key)
+        if hit:
+            return hit
+    except AmapError:
+        pass
+    try:
+        return geocode(name, city, key)
+    except AmapError:
+        return None
+
+
+# ---------------------------------------------------------------- 公交算路
+
+def transit(origin: tuple[float, float], dest: tuple[float, float], citycode: str,
+            period_date: str, period_time: str, key: str = "",
+            strategy: int = 0, nightflag: int = 1, timeout: int = 15) -> dict:
+    """算一对起终点。返回统一结构，失败也是结构。
+
+    Args:
+        origin/dest: (经度, 纬度)，GCJ-02
+        citycode: 城市 adcode，如 "0571"。同城时 city1 和 city2 传同一个值。
+        period_date/period_time: 必须传！不传就按"当前时刻"算，
+            晚上 11 点查出来的可能全是"末班车已过"，数据毫无意义。
+    """
+    key = key or get_key()
+    p = {
+        "key": key,
+        "origin": f"{origin[0]},{origin[1]}",
+        "destination": f"{dest[0]},{dest[1]}",
+        "city1": citycode,
+        "city2": citycode,
+        "strategy": strategy,
+        "nightflag": nightflag,
+        "date": period_date,
+        "time": period_time,
+        "show_fields": "cost",
+    }
+    try:
+        payload = _call_with_retry(TRANSIT_API, p, timeout=timeout)
+    except AmapError as e:
+        return {"status": "error", "error": e.info, "retryable": e.retryable}
+
+    route = payload.get("route") or {}
+    transits = route.get("transits") or []
+    if not transits:
+        # 接口成功但没方案：偏远/无公交覆盖。这是**有效结论**，要缓存。
+        return {"status": "no_route"}
+
+    packed = [_pack(t) for t in transits]
+    best = min(packed, key=lambda x: x["duration_s"] or 10 ** 9)
+    out = dict(best)
+    out["status"] = "ok"
+    out["alt_json"] = json.dumps(packed[1:3], ensure_ascii=False)
+    return out
+
+
+def _pack(t: dict) -> dict:
+    """把一条 transit 方案压成一行。"""
+    cost = t.get("cost") or {}
+    duration = int(cost.get("duration") or 0)
+    fee = cost.get("transit_fee")
+    legs = []
+    for seg in t.get("segments") or []:
+        walk = seg.get("walking") or {}
+        bus = seg.get("bus") or {}
+        rail = seg.get("rail") or {}
+        taxib = seg.get("taxi") or {}
+        line = ""
+        geton = getoff = ""
+        kind = ""
+        if bus:
+            kind = "bus"
+            lines = bus.get("buslines") or []
+            if lines:
+                line = str(lines[0].get("name") or "")
+                geton = str((lines[0].get("departure_stop") or {}).get("name") or "")
+                getoff = str((lines[0].get("arrival_stop") or {}).get("name") or "")
+        elif rail:
+            kind = "rail"
+            line = str(rail.get("name") or "")
+            geton = str((rail.get("departure_stop") or {}).get("name") or "")
+            getoff = str((rail.get("arrival_stop") or {}).get("name") or "")
+        elif taxib:
+            kind = "taxi"
+        else:
+            kind = "walk"
+        legs.append(
+            {
+                "kind": kind,
+                "line": line,
+                "geton": geton,
+                "getoff": getoff,
+                "walk_m": int(walk.get("distance") or 0)
+                if isinstance(walk, dict)
+                else 0,
+            }
+        )
+
+    # 换乘次数 = 乘车段数 - 1（纯步行方案记为 0）
+    rides = sum(1 for s in legs if s["kind"] in ("bus", "rail"))
+    transfers = max(rides - 1, 0)
+    return {
+        "duration_s": duration,
+        "fare_yuan": float(fee) if fee not in (None, "", []) else None,
+        "walk_m": int(t.get("walking_distance") or 0),
+        "distance_m": int(t.get("distance") or 0),
+        "transfer_cnt": transfers,
+        "legs": legs,
+    }
+
+
+# ---------------------------------------------------------------- 限流器
+
+class RateLimiter:
+    """令牌间隔限流。QPS 是硬上限，超了直接被限流，所以宁可慢一点。"""
+
+    def __init__(self, qps: float = DEFAULT_QPS):
+        self.interval = 1.0 / max(qps, 0.1)
+        self._last = 0.0
+
+    def wait(self) -> None:
+        gap = time.time() - self._last
+        if gap < self.interval:
+            time.sleep(self.interval - gap + random.uniform(0, 0.05))
+        self._last = time.time()

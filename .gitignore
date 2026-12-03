@@ -10,6 +10,9 @@ __pycache__/
 
 # 密钥（最重要！）
 .env
+# 高德 Web 服务 Key —— 泄露会被盗刷配额，只放本地
+amap_key.txt
+.amap_key
 
 # 程序输出
 output/
@@ -26,5 +29,10 @@ Thumbs.db
 
 # 本地备份
 *.bak
+# 市内交通 OD 库：体积大、与高德配额绑定，由 scripts/build_od_matrix.py 本地生成
+data/transit_od.db
+data/transit_od.db-wal
+data/transit_od.db-shm
+data/_test_tmp/
 # 用户的个人偏好（本地生成，不进仓库）
 data/profile.json

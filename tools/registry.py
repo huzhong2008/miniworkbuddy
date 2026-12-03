@@ -20,6 +20,7 @@ from .travel_tools import (
     CompareTransport,
     EstimateBudget,
     PlanItinerary,
+    QueryTransit,
     SearchSpots,
 )
 from .weather_tools import GetWeather
@@ -36,6 +37,7 @@ _TOOL_LIST: list[Tool] = [
     PlanItinerary(),
     RevisePlan(),
     GetWeather(),
+    QueryTransit(),
     SearchNotes(),
     SearchFood(),
     PrepareChecklist(),
