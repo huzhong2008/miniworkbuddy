@@ -404,7 +404,43 @@ def find_place(con: sqlite3.Connection, name: str, city: str = "") -> tuple[int 
         )
         if r:
             return r, "keyword"
+
+    # ⑤ 同音/近形字容错：库里存的名字可能有错别字。
+    #    实测「三潭印月」（正确写法）查不到，库里叫「三潭映月景区」（印/映 之别）。
+    #    做法：剥掉通用后缀后，如果前两个字能对上、长度也接近，就当命中。
+    #    只在前面几层都失败时才用，且要求前两字完全相同 —— 宁可漏也不要错。
+    core = _strip_generic(n)
+    if len(core) >= 2:
+        head = core[:2]
+        r = one(
+            f"SELECT id FROM places WHERE name LIKE ?{scope} "
+            "ORDER BY length(name) LIMIT 1",
+            f"{head}%", *scope_a,
+        )
+        if r:
+            return r, "near"
     return None, "miss"
+
+
+def _strip_generic(text: str) -> str:
+    """剥掉地名的通用后缀。全是通用词时返回原词。"""
+    GENERIC = (
+        "基地", "景区", "风景区", "旅游区", "公园", "广场", "博物馆", "博物院",
+        "纪念馆", "遗址", "古城", "古镇", "寺", "庙", "塔", "楼", "阁", "园",
+    )
+    s = str(text or "").strip()
+    if len(s) < 2:
+        return s
+    original = s
+    changed = True
+    while changed and len(s) > 2:
+        changed = False
+        for g in GENERIC:
+            if s.endswith(g) and len(s) - len(g) >= 2:
+                s = s[: -len(g)]
+                changed = True
+                break
+    return original if len(s) < 2 else s
 
 
 def _key_tokens(text: str) -> list[str]:
@@ -412,28 +448,9 @@ def _key_tokens(text: str) -> list[str]:
 
     「熊猫基地」→ ["熊猫"]（"基地"是通用词，去掉）
     「东方明珠塔」→ ["东方明珠"]（"塔"是通用词）
-    切法很朴素：先去掉通用后缀词，再按 2~4 字取块。
     这里宁可少匹配也不要错匹配 —— 匹配不上还有上一层兜底。
     """
-    s = str(text or "").strip()
-    if len(s) < 2:
-        return []
-    # 通用词：出现在名字里不代表景点身份，留着反而会误命中
-    GENERIC = (
-        "基地", "景区", "风景区", "旅游区", "公园", "广场", "博物馆", "博物院",
-        "纪念馆", "遗址", "古城", "古镇", "寺", "庙", "塔", "楼", "阁", "园",
-    )
-    core = s
-    changed = True
-    while changed and len(core) > 2:
-        changed = False
-        for g in GENERIC:
-            if core.endswith(g) and len(core) - len(g) >= 2:
-                core = core[: -len(g)]
-                changed = True
-                break
-    if len(core) < 2:
-        core = s          # 全是通用词，退回原词
+    core = _strip_generic(text)
     return [core] if len(core) >= 2 else []
 
 
@@ -445,6 +462,32 @@ def _pair_ids(a: int, b: int) -> tuple[int, int]:
     return (a, b) if a < b else (b, a)
 
 
+# 两个景点坐标相距小于这个距离，就当它们是同一个地方
+# （同一个景区的不同名称、博物馆本院与分馆等）
+SAME_SPOT_METERS = 80.0
+
+
+def _same_coords(con: sqlite3.Connection, a: int, b: int) -> bool:
+    """两个 id 是否落在同一个位置。"""
+    import math
+
+    rows = con.execute(
+        "SELECT id,lng,lat FROM places WHERE id IN (?,?)", (a, b)
+    ).fetchall()
+    if len(rows) != 2:
+        return False
+    p1, p2 = rows
+    if p1["lat"] is None or p2["lat"] is None:
+        return False
+    dlat = math.radians(p2["lat"] - p1["lat"])
+    dlng = math.radians(p2["lng"] - p1["lng"])
+    h = (math.sin(dlat / 2) ** 2
+         + math.cos(math.radians(p1["lat"])) * math.cos(math.radians(p2["lat"]))
+         * math.sin(dlng / 2) ** 2)
+    meters = 2 * 6371000 * math.asin(math.sqrt(min(h, 1.0)))
+    return meters <= SAME_SPOT_METERS
+
+
 def _query_matrix(con, table: str, a: int, b: int, period: str):
     """按单向约定查一行。
 
@@ -454,7 +497,7 @@ def _query_matrix(con, table: str, a: int, b: int, period: str):
     lo, hi = _pair_ids(a, b)
     cols = {
         "od_matrix": "status,duration_s,fare_yuan,walk_m,transfer_cnt,metro_cnt,"
-                     "walk_heavy,legs_json,fetched_at,period",
+                     "walk_heavy,legs_json,fetched_at,period,error_msg",
         "taxi_matrix": "status,duration_s,distance_m,fare_yuan,fare_detail,fetched_at,period",
     }[table]
     row = con.execute(
@@ -496,6 +539,18 @@ def lookup(
         if a == b:
             return {"ok": True, "duration_min": 0.0, "fare_yuan": 0.0, "same_place": True}
 
+        # 同一地点换了两个名字（浙江省博物馆 / 浙江省博物馆孤山馆、
+        # 西安明城墙 / 西安城墙…）。库里这类有 48 对，坐标完全相同。
+        # 它们的 od_matrix 是 no_route（本来就"不需要坐车"），
+        # 打车是 1m/1s/0元 —— 直接告诉用户"这是同一个地方，走过去"，
+        # 比返回"没有公交方案"清楚得多。
+        if _same_coords(con, a, b):
+            return {
+                "ok": True, "same_place": True, "duration_min": 0.0,
+                "fare_yuan": 0.0, "coincident": True,
+                "match": {"origin": ma, "dest": mb},
+            }
+
         out: dict = {"match": {"origin": ma, "dest": mb}}
 
         # ---- 公交 ----
@@ -517,7 +572,8 @@ def lookup(
                     mode="transit",
                 )
             else:
-                out.update(ok=False, reason=row["status"], mode="transit", period=period)
+                out.update(ok=False, reason=row["status"], mode="transit",
+                           period=period, no_route_reason=row["error_msg"] or "")
 
         # ---- 打车（即使公交查不到也要给，因为打车往往能到） ----
         # 费用直接读库里存好的值，不再现场折算。

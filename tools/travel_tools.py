@@ -2751,7 +2751,7 @@ class QueryTransit(Tool):
 
         warn = []
         if res.get("match") and any(
-            v in ("fuzzy", "alias", "keyword") for v in res["match"].values()
+            v in ("fuzzy", "alias", "keyword", "near") for v in res["match"].values()
         ):
             warn.append("地名是模糊匹配到的，请确认是不是你要的地点")
 
@@ -2779,8 +2779,15 @@ class QueryTransit(Tool):
                 "可以改用行程里的估算值，或先补跑该城市的数据。"
             )
         if reason == "no_route":
+            # 两种 no_route 含义完全不同，别混成一句话
+            if res.get("no_route_reason") == "taxi_only_transit":
+                return (
+                    f"[提示] 「{origin} → {destination}」找不到纯公交方案。\n"
+                    "高德给的方案都要「先打车到车站」再换乘，这种不算公共交通，已排除。"
+                    "建议直接打车。"
+                )
             return (
-                f"[提示] 「{origin} → {destination}」没有纯公共交通方案。\n"
+                f"[提示] 「{origin} → {destination}」没有公共交通方案。\n"
                 "通常是因为两地太近（走路就到，不用坐车），或位置偏远没有公交覆盖。"
             )
         if reason == "error":

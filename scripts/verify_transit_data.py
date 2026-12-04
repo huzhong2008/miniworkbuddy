@@ -247,6 +247,64 @@ def main() -> int:
     except Exception as e:  # noqa: BLE001
         check("路线渲染可用", False, "可导入", f"{type(e).__name__}: {e}")
 
+    # ------------------------------------------------- 11 选路策略
+    section("11. 选路不会选中异常贵的观光专线")
+    try:
+        from tools.amap_client import _pick_best
+
+        def _mk(dur, fare):
+            return {"duration_s": dur, "fare_yuan": fare, "has_taxi": False,
+                    "walk_m": 100, "distance_m": 5000, "transfer_cnt": 0,
+                    "metro_cnt": 0, "legs": []}
+
+        r1 = _pick_best([_mk(1800, 138), _mk(1830, 4)])
+        check("贵方案只快一点 → 选便宜的 4 元",
+              abs(r1["duration_s"] - 1830) < 1 and r1["fare_yuan"] == 4,
+              "1830s/4元", f"{r1['duration_s']}s/{r1['fare_yuan']}元")
+        r2 = _pick_best([_mk(1800, 138), _mk(3000, 4)])
+        check("贵方案快 40% → 选贵的 138 元",
+              abs(r2["duration_s"] - 1800) < 1 and r2["fare_yuan"] == 138,
+              "1800s/138元", f"{r2['duration_s']}s/{r2['fare_yuan']}元")
+        r3 = _pick_best([_mk(2000, 138), _mk(2000, 4)])
+        check("耗时相同 → 选便宜的", r3["fare_yuan"] == 4, "4元", f"{r3['fare_yuan']}元")
+    except Exception as e:  # noqa: BLE001
+        check("选路函数可用", False, "可导入", f"{type(e).__name__}: {e}")
+
+    # ------------------------------------------------- 12 同坐标景点
+    section("12. 同一地点的两个名字")
+    try:
+        from tools import transit_db as tdb2
+
+        c2 = tdb2.connect(readonly=True)
+        for city, a, b in [("杭州", "浙江省博物馆", "浙江省博物馆孤山馆"),
+                           ("西安", "西安明城墙", "西安城墙")]:
+            r = tdb2.lookup(a, b, city=city)
+            check(f"{city} {a}↔{b} 判为同一地点",
+                  bool(r.get("same_place")), "same_place=True",
+                  str(r.get("same_place")))
+        r = tdb2.lookup("西湖", "灵隐寺", city="杭州")
+        check("西湖↔灵隐寺 不误判为同一地点",
+              not r.get("same_place"), "非 same_place", str(r.get("same_place")))
+        c2.close()
+    except Exception as e:  # noqa: BLE001
+        check("同坐标判定可用", False, "可导入", f"{type(e).__name__}: {e}")
+
+    # ------------------------------------------------- 13 no_route 原因
+    section("13. no_route 是否记录了原因")
+    con2 = sqlite3.connect(DB)
+    con2.row_factory = sqlite3.Row
+    kinds = {r["error_msg"] or "(空)": r["c"] for r in con2.execute(
+        "SELECT COALESCE(error_msg,'') error_msg,COUNT(*) c FROM od_matrix "
+        "WHERE status='no_route' GROUP BY error_msg")}
+    print(f"  error_msg 分布：{kinds}")
+    has_reason = any(k != "(空)" for k in kinds)
+    if has_reason:
+        check("部分 no_route 带上了原因", True, "", str(kinds))
+    else:
+        warn("no_route 全都没有原因",
+             "旧数据。重跑后 taxi_only_transit 会被记录，不影响现有可用性")
+    con2.close()
+
     # ---------------------------------------------------------------- 总结
     print(f"\n{'=' * 72}")
     if FAILED:

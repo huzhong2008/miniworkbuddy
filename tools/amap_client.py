@@ -384,7 +384,8 @@ def transit(origin: tuple[float, float], dest: tuple[float, float], citycode: st
     pure = [p for p in packed if not p.get("has_taxi")]
     if not pure:
         return {"status": "no_route", "reason": "taxi_only_transit"}
-    best = min(pure, key=lambda x: x["duration_s"] or 10 ** 9)
+
+    best = _pick_best(pure)
     out = dict(best)
     out["status"] = "ok"
     # 步行占比过高说明这不是一个实用的公交方案（高德会给远郊组合返回
@@ -396,6 +397,52 @@ def transit(origin: tuple[float, float], dest: tuple[float, float], citycode: st
     out["alt_json"] = json.dumps(
         [p for p in pure if p is not best][:2], ensure_ascii=False)
     return out
+
+
+# 票价明显偏高的阈值。市内公交/地铁通常几元钱，观光专线、机场大巴、
+# 跨县班线能到几十上百。这些线路本身合法，但**不该在耗时几乎相同时
+# 挤掉普通公交**：实测三亚蜈支洲岛→亚特兰蒂斯，选中了 138 元的观光
+# 线，而同一份数据里 4 元普通公交只慢 3 分钟。
+FARE_OUTLIER = 20.0
+# 判定"耗时几乎相同"的容忍度：贵方案要比便宜方案快 25% 以上，
+# 才值得为它多花钱。
+FARE_SPEEDUP_REQUIRED = 0.75
+
+
+def _pick_best(pure: list[dict]) -> dict:
+    """从纯公交方案里挑一条。
+
+    不是简单地取耗时最短 —— 那样会选中观光专线/机场大巴，
+    出现"40 分钟 60 元"这种明显不合理的推荐。策略分三步：
+
+      1. 先把票价正常的方案挑出来（fare <= FARE_OUTLIER）
+      2. 如果存在正常票价的方案，就在它们里面取最快的；
+         但如果某个贵方案能快 25% 以上（真的省很多时间），还是选它
+      3. 全部方案都贵（偏远地区常见），那就在全部里取最快的
+
+    这样既不会因为抠票价而让人多坐一小时车，也不会推荐 138 元的观光线
+    去替代 4 元的普通公交。
+    """
+    best_time = min(pure, key=lambda x: x["duration_s"] or 10 ** 9)
+
+    # 没有票价的方案（接口没返回）当作正常价，不能因为缺数据就排除
+    cheap = [
+        p for p in pure
+        if p.get("fare_yuan") is None or p["fare_yuan"] <= FARE_OUTLIER
+    ]
+    if not cheap:
+        return best_time          # 没有正常价位的可选，只能认了
+
+    fastest_cheap = min(cheap, key=lambda x: x["duration_s"] or 10 ** 9)
+    if best_time is fastest_cheap:
+        return best_time
+
+    # 最快的方案比最快的便宜方案还要贵：只有快很多才值得
+    bt = best_time["duration_s"] or 10 ** 9
+    ct = fastest_cheap["duration_s"] or 10 ** 9
+    if ct and bt <= ct * FARE_SPEEDUP_REQUIRED:
+        return best_time          # 确实快得多，认这个贵方案
+    return fastest_cheap
 
 
 # 高德的 bus 段里其实同时装着公交和地铁 —— 地铁线路名形如

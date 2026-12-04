@@ -87,8 +87,9 @@ def todo_rows(con: sqlite3.Connection, city_filter: str = "", retry_failed: bool
         sql += " AND city=?"
         args.append(city_filter)
     if not retry_failed:
-        # 失败的标成 unresolved_failed，默认跳过，避免每次重跑都重撞同样的墙
-        sql += " AND geo_source != 'unresolved_failed'"
+        # 失败的标成 unresolved_failed，默认跳过，避免每次重跑都重撞同样的墙；
+        # unresolved_far 同理（同名异地，重试也是同样的结果）
+        sql += " AND geo_source NOT IN ('unresolved_failed','unresolved_far')"
     sql += " ORDER BY city, id"
     return con.execute(sql, args).fetchall()
 
@@ -116,17 +117,46 @@ def run(city_filter: str = "", retry_failed: bool = False, limit: int = 0) -> in
         return 0
 
     limiter = amap_client.RateLimiter(qps=2.5)
-    ok = fail = low = 0
+    ok = fail = far = low = 0
     started = time.time()
+
+    # 各城市中心点：用已定位景点的中位坐标。距离校验靠它判断
+    # "高德返回的这个点是不是在本市" —— 同名异地（丽江的黑龙潭 vs
+    # 华坪县的黑龙潭，相距 120km）只能靠距离挡住。
+    import statistics
+
+    centers: dict[str, tuple[float, float]] = {}
+    for city in {r["city"] for r in todo}:
+        pts = con.execute(
+            "SELECT lng,lat FROM places WHERE city=? AND lat IS NOT NULL", (city,)
+        ).fetchall()
+        if pts:
+            centers[city] = (
+                statistics.median([p["lng"] for p in pts]),
+                statistics.median([p["lat"] for p in pts]),
+            )
 
     for i, row in enumerate(todo, 1):
         limiter.wait()
-        hit = amap_client.resolve(row["name"], row["city"])
+        city = row["city"]
+        center = centers.get(city, (row["lng"], row["lat"]))
+        hit = amap_client.resolve_in_city(row["name"], city, center, max_km=60.0)
         if hit is None:
-            con.execute(
-                "UPDATE places SET geo_source='unresolved_failed' WHERE id=?", (row["id"],)
-            )
-            fail += 1
+            # 再试一次不带距离校验的，看是"名字不匹配"还是"距离太远"
+            raw = amap_client.resolve(row["name"], city)
+            if raw is not None:
+                # 名字对得上但离本市太远 —— 大概率是同名异地，宁可留空
+                con.execute(
+                    "UPDATE places SET geo_source='unresolved_far', raw_json=? WHERE id=?",
+                    (json.dumps(raw.get("raw"), ensure_ascii=False)[:4000], row["id"]),
+                )
+                far += 1
+            else:
+                con.execute(
+                    "UPDATE places SET geo_source='unresolved_failed' WHERE id=?",
+                    (row["id"],),
+                )
+                fail += 1
         else:
             con.execute(
                 "UPDATE places SET lng=?, lat=?, adcode=?, geo_level=?, geo_source=?, "
@@ -145,16 +175,20 @@ def run(city_filter: str = "", retry_failed: bool = False, limit: int = 0) -> in
             con.commit()
             speed = i / max(time.time() - started, 1e-9)
             eta = (total - i) / max(speed, 1e-9) / 60
-            print(f"  {i}/{total}  成功 {ok} 失败 {fail} 低精度 {low}  "
+            print(f"  {i}/{total}  成功 {ok} 失败 {fail} 太远 {far} 低精度 {low}  "
                   f"{speed:.1f} 条/秒  预计剩余 {eta:.0f} 分钟")
 
     con.commit()
     transit_db.set_meta(con, "geocoded_at", time.strftime("%Y-%m-%d %H:%M:%S"))
     transit_db.set_meta(con, "geocode_ok", str(ok))
     transit_db.set_meta(con, "geocode_fail", str(fail))
+    transit_db.set_meta(con, "geocode_far", str(far))
     con.commit()
 
-    print(f"\n完成：成功 {ok}，失败 {fail}，其中低精度(需人工复核) {low}")
+    print(f"\n完成：成功 {ok}，失败 {fail}，距离过远被拒 {far}，其中低精度(需人工复核) {low}")
+    if far:
+        print(f"  「距离过远」= 名字匹配上了但坐标离本市太远，大概率是同名异地，"
+              f"已留空不参与计算。用 --review 查看。")
     print(f"耗时 {(time.time()-started)/60:.1f} 分钟")
     if low:
         print("建议下一步跑：python scripts/geocode_spots.py --review")
@@ -180,18 +214,25 @@ def review(limit: int = 200) -> int:
     failed = con.execute(
         "SELECT COUNT(*) FROM places WHERE geo_source='unresolved_failed'"
     ).fetchone()[0]
+    far = con.execute(
+        "SELECT COUNT(*) FROM places WHERE geo_source='unresolved_far'"
+    ).fetchone()[0]
     total = con.execute("SELECT COUNT(*) FROM places").fetchone()[0]
     got = con.execute("SELECT COUNT(*) FROM places WHERE lat IS NOT NULL").fetchone()[0]
 
-    print(f"总计 {total} 条，已有坐标 {got} 条，解析失败 {failed} 条")
+    print(f"总计 {total} 条，已有坐标 {got} 条，名字搜不到 {failed} 条，"
+          f"同名异地被拒 {far} 条")
     print(f"需要人工复核的前 {len(rows)} 条：\n")
     print(f"{'城市':<6}{'名称':<24}{'经度':>10}{'纬度':>10}  {'等级':<8}{'置信':>5}  {'来源'}")
     for r in rows:
         lng = f"{r['lng']:.5f}" if r["lng"] is not None else "-"
         lat = f"{r['lat']:.5f}" if r["lat"] is not None else "-"
         conf = f"{r['confidence']:.2f}" if r["confidence"] is not None else "-"
+        tag = r["geo_source"] or "-"
+        if tag == "unresolved_far":
+            tag = "unresolved_far(同名异地)"
         print(f"{r['city']:<6}{r['name'][:22]:<24}{lng:>10}{lat:>10}  "
-              f"{(r['geo_level'] or '-'):<8}{conf:>5}  {r['geo_source'] or '-'}")
+              f"{(r['geo_level'] or '-'):<8}{conf:>5}  {tag}")
     print("\n发现坐标错的，手工覆盖：")
     print("  python scripts/geocode_spots.py --set 杭州,西湖,120.13117,30.24194")
     con.close()

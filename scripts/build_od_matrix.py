@@ -180,7 +180,7 @@ def run_taxi_city(con, city: str, period: str, args, budget: list[int]) -> tuple
                          now),
                     )
                     ok += 1
-                    if priced:
+                    if priced and priced["fare"] > 0:
                         taxed += 1
                 else:
                     # 没返回：可能是无路可达，也可能是这批里个别点失败。
@@ -232,7 +232,7 @@ def run_transit_city(con, city: str, period: str, args, budget: list[int]) -> tu
 
     limiter = amap_client.RateLimiter(qps=args.qps)
     ok = no_route = err = 0
-    metro = heavy = 0
+    metro = heavy = taxi_only = 0
     started = time.time()
     truncated = False
     coords: dict[int, tuple[float, float]] = {}
@@ -275,11 +275,18 @@ def run_transit_city(con, city: str, period: str, args, budget: list[int]) -> tu
             if res.get("walk_heavy"):
                 heavy += 1
         elif res["status"] == "no_route":
+            # 把原因也存下来。两种 no_route 的含义完全不同：
+            #   (无 reason)          接口返回 0 个方案 → 真的没有公交
+            #   taxi_only_transit    有方案但全含打车接驳 → 被我们过滤掉了
+            # 不区分的话，验收时无法判断"没有公交"到底是真的还是没有纯公交。
             con.execute(
                 "INSERT OR REPLACE INTO od_matrix(origin_id,dest_id,period,status,"
-                "api,fetched_at) VALUES (?,?,?,?,?,?)",
-                (a, b, period, "no_route", "amap_v5", now),
+                "api,fetched_at,error_msg) VALUES (?,?,?,?,?,?,?)",
+                (a, b, period, "no_route", "amap_v5", now,
+                 res.get("reason") or ""),
             )
+            if res.get("reason") == "taxi_only_transit":
+                taxi_only += 1
             no_route += 1
         else:
             if res.get("retryable"):
@@ -310,6 +317,9 @@ def run_transit_city(con, city: str, period: str, args, budget: list[int]) -> tu
     if ok:
         print(f"    其中含地铁 {metro} 对（{metro/ok*100:.0f}%），"
               f"步行过多不实用 {heavy} 对（{heavy/ok*100:.0f}%）")
+    if no_route and taxi_only:
+        print(f"    无方案 {no_route} 对中，{taxi_only} 对是「只有打车接驳、"
+              f"没有纯公交」")
     return ok, no_route, err, truncated
 
 
