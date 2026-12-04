@@ -385,6 +385,13 @@ def transit(origin: tuple[float, float], dest: tuple[float, float], citycode: st
     if not pure:
         return {"status": "no_route", "reason": "taxi_only_transit"}
 
+    # 直线距离很近：走路比坐车快，不该推荐任何公交方案。
+    # 实测上海老城隍庙→石库门 0.6km，高德只有 62 元的观光专线方案
+    # （这一带没有普通公交），照存进库会给出荒谬的建议。
+    straight = haversine_km(origin[0], origin[1], dest[0], dest[1])
+    if straight <= WALK_INSTEAD_KM:
+        return {"status": "no_route", "reason": "too_close", "straight_km": straight}
+
     best = _pick_best(pure)
     out = dict(best)
     out["status"] = "ok"
@@ -407,42 +414,79 @@ FARE_OUTLIER = 20.0
 # 判定"耗时几乎相同"的容忍度：贵方案要比便宜方案快 25% 以上，
 # 才值得为它多花钱。
 FARE_SPEEDUP_REQUIRED = 0.75
+# 为了省钱愿意多花的时间：便宜方案耗时的 1.4 倍以内都算可接受。
+CHEAP_WINDOW = 1.4
+# 但"多花时间省钱"这笔交易要真的划算。实测全库：放宽到 1.4 窗口能平均
+# 省 2.4 元、却要多花 12 分钟 —— 对旅行者不划算。所以要求：
+#   · 省下的钱 >= 5 元，且
+#   · 每分钟多花的时间至少省回 0.5 元
+MIN_FARE_SAVING = 5.0
+MIN_SAVING_PER_MINUTE = 0.5
+
+# 太近的距离不该推荐坐车。实测上海老城隍庙→石库门直线只 0.6 公里，
+# 高德却给出两个 62 元的方案（都要坐"都市观光旅游1线"）——
+# 因为这一带没有普通公交线路。走 10 分钟就到，没必要花 62 元。
+WALK_INSTEAD_KM = 1.2
 
 
 def _pick_best(pure: list[dict]) -> dict:
-    """从纯公交方案里挑一条。
+    """从纯公交方案里挑一条。不能只看耗时。
 
-    不是简单地取耗时最短 —— 那样会选中观光专线/机场大巴，
-    出现"40 分钟 60 元"这种明显不合理的推荐。策略分三步：
+    只看 `min(duration_s)` 会选中观光专线/机场大巴，出现"40 分钟 60 元"
+    这种明显不合理的推荐。但只按绝对票价阈值筛也不行 —— 有些线路全部候选
+    都很贵（三亚出岛、跨县线路），绝对阈值会一个都留不下。
 
-      1. 先把票价正常的方案挑出来（fare <= FARE_OUTLIER）
-      2. 如果存在正常票价的方案，就在它们里面取最快的；
-         但如果某个贵方案能快 25% 以上（真的省很多时间），还是选它
-      3. 全部方案都贵（偏远地区常见），那就在全部里取最快的
+    所以用**相对比较**：
+      1. 找出最便宜的方案（便宜档）
+      2. 在"耗时不比它慢太多"的方案里取最快的
+      3. 但如果某个更贵的方案能快 25% 以上，还是选快的
 
-    这样既不会因为抠票价而让人多坐一小时车，也不会推荐 138 元的观光线
-    去替代 4 元的普通公交。
+    「不比它慢太多」= 便宜方案耗时的 1.4 倍以内。
+    这样既不会为省几块钱多坐一小时车，也不会推荐贵 30 倍的观光专线。
     """
-    best_time = min(pure, key=lambda x: x["duration_s"] or 10 ** 9)
+    if len(pure) == 1:
+        return pure[0]
 
-    # 没有票价的方案（接口没返回）当作正常价，不能因为缺数据就排除
-    cheap = [
-        p for p in pure
-        if p.get("fare_yuan") is None or p["fare_yuan"] <= FARE_OUTLIER
-    ]
-    if not cheap:
-        return best_time          # 没有正常价位的可选，只能认了
+    def dur(p):
+        return p["duration_s"] or 10 ** 9
 
-    fastest_cheap = min(cheap, key=lambda x: x["duration_s"] or 10 ** 9)
-    if best_time is fastest_cheap:
-        return best_time
+    def fare(p):
+        # 没有票价的当作"未知"，不参与最便宜的比较，但不排除
+        return p["fare_yuan"] if p.get("fare_yuan") is not None else None
 
-    # 最快的方案比最快的便宜方案还要贵：只有快很多才值得
-    bt = best_time["duration_s"] or 10 ** 9
-    ct = fastest_cheap["duration_s"] or 10 ** 9
-    if ct and bt <= ct * FARE_SPEEDUP_REQUIRED:
-        return best_time          # 确实快得多，认这个贵方案
-    return fastest_cheap
+    # 最快的方案
+    fastest = min(pure, key=dur)
+    # 最便宜的方案（只看有票价的）
+    priced = [p for p in pure if fare(p) is not None]
+    if not priced:
+        return fastest
+    cheapest = min(priced, key=lambda p: fare(p))
+
+    # 如果最快的本来就是最便宜的，直接用它
+    if fastest is cheapest:
+        return fastest
+
+    # 最快的比最便宜的贵：只有显著更快才值得
+    if dur(fastest) <= dur(cheapest) * FARE_SPEEDUP_REQUIRED:
+        return fastest
+
+    # 否则在"不太慢"的方案里挑最便宜的
+    limit = dur(cheapest) * CHEAP_WINDOW
+    affordable = [p for p in priced if dur(p) <= limit]
+    if not affordable:
+        return cheapest
+    candidate = min(affordable, key=lambda p: (fare(p), dur(p)))
+
+    # 最后一道关：为了这个便宜方案多花的时间，得真的换回足够的钱。
+    # 实测放宽到 1.4 窗口时，全库平均只省 2.4 元却要多花 12 分钟 ——
+    # 那种情况不如直接给最快的方案。
+    save = (fare(fastest) or 0) - (fare(candidate) or 0)
+    extra_min = ((dur(candidate) - dur(fastest)) or 0) / 60.0
+    if save < MIN_FARE_SAVING:
+        return fastest
+    if extra_min > 0 and save / extra_min < MIN_SAVING_PER_MINUTE:
+        return fastest
+    return candidate
 
 
 # 高德的 bus 段里其实同时装着公交和地铁 —— 地铁线路名形如

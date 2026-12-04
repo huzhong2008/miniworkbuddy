@@ -27,12 +27,16 @@ tmp/
 .DS_Store
 Thumbs.db
 
-# 本地备份
+# 本地备份（*.bak / *.bak2 / *.bak_20261204 这类都要挡住，
+# 曾经因为 *.bak 只匹配一种后缀，把 84MB 的 .bak2 提交进了仓库）
 *.bak
+*.bak[0-9]*
+*.db.bak*
 # 市内交通库：体积大、与高德配额绑定，由 scripts/build_od_matrix.py 本地生成
 data/transit_od.db
 data/transit_od.db-wal
 data/transit_od.db-shm
+data/transit_od.db.*
 # 测试用的临时库（含 WAL/SHM 兄弟文件，容易漏删）
 data/_*.db
 data/_*.db-wal
