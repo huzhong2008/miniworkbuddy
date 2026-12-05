@@ -136,19 +136,127 @@ def verify_plane() -> None:
 
 
 def verify_slow() -> None:
-    text = run_case("普速 上海→西安 3 天", {
-        "city": "西安", "days": 3, "origin": "上海",
+    """夕发朝至必须限定普速、并且按硬卧计价。"""
+    text = run_case("普速 北京→西安 3 天", {
+        "city": "西安", "days": 3, "origin": "北京",
         "start_date": "2026-12-06", "travel_mode": "普速",
     })
     if text.startswith("[错误]"):
         return
     wins = parse_windows(text)
     check(len(wins) >= 1, "普速：至少给出一条时间窗")
-    # 夕发朝至是可选项，查到就用；查不到也应该给出说明而不是崩掉
-    if any("夕发朝至" in w for w in wins):
-        check(True, "普速：识别出夕发朝至车次")
+    sleepers = [w for w in wins if "夕发朝至" in w]
+    if sleepers:
+        w = sleepers[0]
+        check("硬卧" in w, "夕发朝至：明确标注按硬卧计价")
+        m = re.search(r"硬卧\s*([\d.]+)\s*元", w)
+        check(m is not None, "夕发朝至：给出了具体硬卧金额")
+        if m:
+            price = float(m.group(1))
+            # 硬卧不可能便宜到几十块，也不可能贵到动卧的六百多
+            check(60 <= price <= 700,
+                  f"夕发朝至：硬卧价 {price:.0f} 元在合理区间（实测普速 200~400）")
     else:
-        check(True, "普速：该线路无夕发朝至，已按当日达处理（不算错）")
+        print("    （该线路当天没有可用夕发朝至普速，跳过硬卧断言）")
+
+
+def verify_cheap_hsr() -> None:
+    """高铁人均 ≤100 元时直接选高铁。上海→杭州实测同站二等座 71 元。"""
+    text = run_case("高铁≤100 上海→杭州（自动模式）", {
+        "city": "杭州", "days": 3, "origin": "上海", "start_date": "2026-12-06",
+    })
+    if text.startswith("[错误]"):
+        return
+    wins = parse_windows(text)
+    go = [w for w in wins if "去程" in w]
+    check(bool(go), "≤100 规则：输出了去程时间窗")
+    if not go:
+        return
+    w = go[0]
+    check("直接选高铁" in w, "≤100 规则：说明了「直接选高铁」")
+    m = re.search(r"二等座低至\s*([\d.]+)\s*元", w)
+    check(m is not None, "≤100 规则：给出了二等座价格")
+    if m:
+        check(float(m.group(1)) <= 100,
+              f"≤100 规则：触发价格为 {m.group(1)} 元（应 ≤100）")
+    check("夕发朝至" not in w, "≤100 规则：没有退化成夕发朝至")
+
+
+def verify_min_depart() -> None:
+    """所有被选中的车次都不得早于 07:00 出发。"""
+    cases = [
+        ("高铁 上海→杭州", {"city": "杭州", "days": 2, "origin": "上海",
+                            "start_date": "2026-12-06"}),
+        ("普速 北京→西安", {"city": "西安", "days": 2, "origin": "北京",
+                            "start_date": "2026-12-06", "travel_mode": "普速"}),
+    ]
+    for title, args in cases:
+        text = run_case(f"07:00 下限 {title}", args)
+        if text.startswith("[错误]"):
+            continue
+        wins = parse_windows(text)
+        bad = []
+        for w in wins:
+            for hm in re.findall(r"(\d{2}:\d{2})", w):
+                hh, mm = map(int, hm.split(":"))
+                # 只有"发车/去程起点"的时刻才受约束；到站时刻可能很早（夕发朝至到站 06:51）
+                if hh < 7 and "次日" not in w:
+                    bad.append(hm)
+        check(not bad, f"{title}：没有早于 07:00 的发车时刻（发现 {bad[:3]}）")
+
+
+def verify_default_origin() -> None:
+    """不传 origin 时按默认出发地（北京）排时间窗。"""
+    text = run_case("默认出发地 杭州 3 天（不传 origin）", {
+        "city": "杭州", "days": 3, "start_date": "2026-12-06",
+    })
+    if text.startswith("[错误]"):
+        return
+    wins = parse_windows(text)
+    check(bool(wins), "默认出发地：仍然排出了时间窗（说明补了北京）")
+    # 用 itinerary.json 里的 travel.origin 核对
+    path = ROOT / "output" / "itinerary.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        travel = data.get("travel") or {}
+        check(travel.get("origin") == "北京",
+              f"默认出发地：itinerary.json 里的 origin 是北京，实际 {travel.get('origin')!r}")
+        check(travel.get("default_origin") is True,
+              "默认出发地：标记了 default_origin=true")
+    except Exception as exc:
+        check(False, f"默认出发地：读不到 itinerary.json（{exc}）")
+
+
+def verify_ignore_transport() -> None:
+    """ignore_transport=true 时：不排时间窗、预算不计往返交通。"""
+    text = run_case("忽略往返交通：杭州 3 天", {
+        "city": "杭州", "days": 3, "ignore_transport": True,
+    })
+    if text.startswith("[错误]"):
+        return
+    check(not parse_windows(text), "忽略交通：没有任何「时间窗｜」行")
+
+    path = ROOT / "output" / "itinerary.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        travel = data.get("travel") or {}
+        check(travel.get("ignored") is True, "忽略交通：itinerary.json 标记 ignored=true")
+    except Exception as exc:
+        check(False, f"忽略交通：读不到 itinerary.json（{exc}）")
+
+    # 每天仍是 09:00 起排
+    for day in (data.get("day_list") or [])[:1]:
+        first = day.get("first_spot_start")
+        if first is not None:
+            check(first >= DAY_START_MIN,
+                  f"忽略交通：首日景点 {first} 分钟 ≥ 09:00")
+
+    # 预算：交通行记 0
+    b = run_tool("estimate_budget", {"days": 3, "people": 2, "ignore_transport": True})
+    check("不计往返交通" in b, "忽略交通：预算里注明「不计往返交通」")
+    m = re.search(r"\|\s*交通（往返）\s*\|[^|]*\|\s*([\d.]+)\s*元", b)
+    check(m is not None and float(m.group(1)) == 0,
+          f"忽略交通：交通行金额为 0（实际 {m.group(1) if m else 'N/A'}）")
 
 
 def verify_degrade() -> None:
@@ -195,6 +303,10 @@ def main() -> int:
         verify_rail(trains)
         verify_plane()
         verify_slow()
+        verify_cheap_hsr()
+        verify_min_depart()
+        verify_default_origin()
+        verify_ignore_transport()
         verify_degrade()
 
     print()

@@ -196,7 +196,7 @@ def verify_gap() -> None:
               "厦门", "长沙", "郑州", "苏州", "重庆", "大连", "宁波", "济南"]
     ends = []
     for city in cities:
-        text = run_tool("plan_itinerary", {"city": city, "days": 3, "pace": "舒适"})
+        text = run_tool("plan_itinerary", {"city": city, "days": 3, "pace": "舒适", "ignore_transport": True})
         if text.startswith("[错误]"):
             continue
         for d in parse_days(text):
@@ -258,7 +258,7 @@ def verify_plans() -> None:
     }
 
     for city, days in CASES:
-        text = run_tool("plan_itinerary", {"city": city, "days": days, "pace": "舒适"})
+        text = run_tool("plan_itinerary", {"city": city, "days": days, "pace": "舒适", "ignore_transport": True})
         check(not text.startswith("[错误]"), f"{city} {days}天：工具报错 {text[:120]}")
         if text.startswith("[错误]"):
             continue
@@ -330,7 +330,7 @@ def verify_plans() -> None:
                       f"{city} Day{idx}「{sp['name']}」时段列不是合法值：{sp['slot']!r}")
 
         # 确定性：同输入跑两次必须一致
-        again = run_tool("plan_itinerary", {"city": city, "days": days, "pace": "舒适"})
+        again = run_tool("plan_itinerary", {"city": city, "days": days, "pace": "舒适", "ignore_transport": True})
         check(text == again, f"{city} {days}天：同样输入两次结果不一致（不确定）")
 
         print(f"  {city} {days}天：{len(parsed)} 天，"
@@ -340,6 +340,8 @@ def verify_plans() -> None:
     text = run_tool("plan_itinerary", {
         "city": "杭州", "days": 3, "pace": "舒适",
         "exclude": "西湖", "max_spots": 2,
+        # 这些用例只验排程规则，不验交通；传 ignore_transport 保持离线、可复现
+        "ignore_transport": True,
     })
     check("西湖 · " not in text and "| 西湖 " not in text.split("## 当地美食")[0],
           "exclude 没生效：西湖仍然出现在行程里")

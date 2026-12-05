@@ -11,6 +11,13 @@ import os
 import re
 from dataclasses import dataclass, field
 
+# 默认出发地只在 tools/travel_tools.py 定义一处，这里引用它，
+# 避免"提示词说北京、MockLLM 说上海"这种两套默认值的老问题。
+try:  # 允许单独 import 本模块做离线检查时不炸
+    from tools.travel_tools import DEFAULT_ORIGIN
+except Exception:  # pragma: no cover
+    DEFAULT_ORIGIN = "北京"
+
 
 # ---------------------------------------------------------------- 演示任务清单
 #
@@ -110,7 +117,9 @@ def parse_task(task: str) -> dict:
             origin = ""
     if not city:
         city = "杭州"
-    origin = (origin or "上海").strip()
+    # 默认出发地与 tools/travel_tools.py 的 DEFAULT_ORIGIN 保持一致（北京）。
+    # 不要在这里写死字符串，否则改一处漏一处。
+    origin = (origin or DEFAULT_ORIGIN).strip()
     city = city.strip()
 
     # 偏好标签
@@ -356,7 +365,12 @@ class MockLLM:
             return {"city": city, "days": days}
 
         if name == "plan_itinerary":
-            return {"city": city, "days": days, "pace": p["pace"], "tags": p["tags"]}
+            # origin 必须传：这是演示任务里明确写了的出发地（如"广州出发去杭州"）。
+            # 不传会退到工具的默认出发地（北京），排出来的时间窗跟任务对不上。
+            # start_date 故意不传：它默认取"明天"，每天都会变，
+            # 传进去会让回放键天天变、离线演示永远命中不了。
+            return {"city": city, "days": days, "pace": p["pace"],
+                    "tags": p["tags"], "origin": p["origin"]}
 
         if name == "search_food":
             itinerary = _last_tool_text(messages, "plan_itinerary")

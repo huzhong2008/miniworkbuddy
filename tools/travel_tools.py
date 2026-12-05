@@ -80,6 +80,18 @@ STATION_TRANSFER_DEFAULT = {"高铁": 45, "飞机": 60}   # 站点接驳兜底�
 AIRPORT_BLOCK_OUT = (0, 12 * 60)        # 飞机：首日上午留空 00:00–12:00
 AIRPORT_BLOCK_BACK = (13 * 60, 24 * 60)  # 飞机：末日 13:00 后留空
 
+# 用户没填出发地时的默认值。
+# 改这里一处即可，提示词、MockLLM、文档都要跟着对齐。
+DEFAULT_ORIGIN = "北京"
+
+# 铁路出发下限。用户要求「乘坐铁路旅行时火车出发时间不要早于早 7 点」——
+# 实测上海→杭州有 20 趟 07:00 前发车（最早 04:08），不滤掉会排出"凌晨赶车"的行程。
+MIN_RAIL_DEPART_MIN = 7 * 60
+
+# 高铁人均单程 ≤ 此值就直接选高铁：便宜到这个程度，
+# 没必要再为了省几十块去比价、或者去睡一晚火车。
+CHEAP_HSR_MAX = 100
+
 
 def _dump_json(name: str, payload: dict) -> None:
     """把结构化结果写进 output/，供界面侧栏读取（失败不影响主流程）。"""
@@ -1053,6 +1065,38 @@ def _minutes_of(hhmm) -> int | None:
         return None
 
 
+def _depart_ok(row: dict) -> bool:
+    """这趟车是否在 07:00 之后出发（用户要求不早于早 7 点）。
+
+    出发时间缺失时**放行**：宁可保留一趟可疑车次，
+    也别因为一个空字段把整条线路的车全滤掉。
+    """
+    start = _minutes_of(row.get("start_time"))
+    return True if start is None else start >= MIN_RAIL_DEPART_MIN
+
+
+def _filter_by_depart(rows: list[dict]) -> tuple[list[dict], bool]:
+    """按 07:00 出发下限过滤。返回 (结果, 是否全被滤光)。
+
+    全部滤光时**原样返回**：真实情况是这条线路只有凌晨车，
+    与其返回空表让下游以为"没车"，不如保留并让调用方加一句提示。
+    """
+    kept = [r for r in rows if _depart_ok(r)]
+    if not kept:
+        return rows, True
+    return kept, False
+
+
+def _berth_price(row: dict) -> float | None:
+    """硬卧报价（元/人）。没有报价返回 None。
+
+    夕发朝至一律按硬卧计价——用户明确要求。
+    硬卧是普速过夜车的标准座席，比硬座贵但能躺下；
+    用硬座价报过夜车会严重低估真实花费。
+    """
+    return _parse_seat_prices(row).get("硬卧")
+
+
 def _night_overlap_minutes(start_hhmm, duration_min) -> int:
     """这一趟车在 22:00–次日 06:00 的睡眠窗口里待了多久（分钟）。
 
@@ -1118,11 +1162,20 @@ def _pick_slow_train(rows: list[dict]) -> dict:
     slow = [r for r in rows if str(r.get("train_class_name") or "").strip() in SLOW_CLASSES]
     result = {"ok": False, "row": None, "price": 0.0, "seat": "",
               "overnight": False, "night_min": 0, "count": len(slow), "reason": "",
-              "cheapest_overnight": None, "cheapest_daytime": None}
+              "cheapest_overnight": None, "cheapest_daytime": None,
+              "early_filtered": False}
 
     if not slow:
         result["reason"] = "该线路没有普速车次"
         return result
+
+    # 07:00 出发下限：凌晨发车的普速不参与比价（用户明说不坐早于 7 点的车）
+    slow, all_early = _filter_by_depart(slow)
+    result["early_filtered"] = all_early
+    # 过滤后要同步 count，否则说明里「共 N 趟普速可选」会多算
+    result["count"] = len(slow)
+    if all_early:
+        result["reason"] = f"该线路的 {len(slow)} 趟普速车全部在 07:00 前发车"
 
     # 给每趟车算「有效价」：过夜必须用硬卧，白天用硬座
     candidates = []
@@ -1223,6 +1276,11 @@ def _slow_summary(pick: dict, people: int) -> list[str]:
 
     if pick.get("reason"):
         lines.append(f"提示：{pick['reason']}")
+    if pick.get("early_filtered"):
+        lines.append(
+            f"提示：该线路的普速车全部在 {MIN_RAIL_DEPART_MIN // 60:02d}:00 前发车，"
+            f"已保留并如实标注（实际出行请自行确认）"
+        )
     lines.append(
         f"共 {pick['count']} 趟普速可选；过夜车一律按硬卧报价，不算硬座"
     )
@@ -1341,6 +1399,12 @@ def _pick_rail_price(rows: list[dict], seat: str) -> dict:
     if not priced:
         return {"ok": False}
 
+    # 07:00 出发下限：不拿凌晨的车报"最低价"，否则用户点开 12306 会发现买不到
+    kept = [x for x in priced if _depart_ok(x["row"])]
+    early_filtered = not kept
+    if kept:
+        priced = kept
+
     g_only = [x for x in priced if x["type"] == "G"]
     chosen = g_only if g_only else priced
     cheapest = min(chosen, key=lambda x: x["price"])
@@ -1358,6 +1422,7 @@ def _pick_rail_price(rows: list[dict], seat: str) -> dict:
         "all_min": min(x["price"] for x in priced),
         "types": types,
         "cheapest_type": cheapest["type"],
+        "early_filtered": early_filtered,
     }
 
 
@@ -1429,6 +1494,11 @@ def _rail_summary(info: dict, origin: str, destination: str,
         )
     if info.get("filtered"):
         lines.append("提示：查询的是今天，已剔除当前时刻之后 30 分钟内会发车的车次")
+    if pick.get("early_filtered"):
+        lines.append(
+            f"提示：该线路的车次全部在 {MIN_RAIL_DEPART_MIN // 60:02d}:00 前发车，"
+            f"已保留并如实标注（实际出行请自行确认）"
+        )
     if info.get("note"):
         lines.append(f"提示：{info['note']}")
     return lines
@@ -1491,8 +1561,12 @@ def _rail_legs(origin: str, city: str, start_date: str) -> dict:
 
     只认 day_difference == "0" 的车次（当日出发当日抵达）——用户明确要求
     「要求当日出发当日抵达」。夕发朝至的普速另走 _slow_overnight()。
+
+    额外返回 price：符合 07:00 下限的当日达车次里，二等座最低价。
+    上层据此判断"高铁是不是便宜到不用再比价了"。
     """
-    out: dict = {"ok": False, "reason": "", "out_first_arrive": None, "out_desc": ""}
+    out: dict = {"ok": False, "reason": "", "out_first_arrive": None,
+                 "out_desc": "", "price": None, "early_filtered": False}
     try:
         datetime.strptime(start_date, "%Y-%m-%d")
     except ValueError:
@@ -1509,17 +1583,42 @@ def _rail_legs(origin: str, city: str, start_date: str) -> dict:
     if not same_day:
         out["reason"] = f"{start_date} 没有当日达的车次"
         return out
+
+    # 07:00 下限：凌晨发车的方案不排进行程
+    same_day, all_early = _filter_by_depart(same_day)
+    out["early_filtered"] = all_early
+    if all_early:
+        # 全部在 07:00 前：不能拿凌晨车排窗口，直接降级（首日按 09:00 起）
+        out["reason"] = f"{start_date} 的当日达车次全部在 07:00 前发车，未排时间窗"
+        return out
+
     first = min(same_day, key=lambda r: _hhmm_to_min(r.get("arrive_time")))
     out["out_first_arrive"] = _hhmm_to_min(first.get("arrive_time"))
     out["out_desc"] = (f"{first.get('station_train_code')} "
                        f"{first.get('start_time')}→{first.get('arrive_time')}")
+
+    # 二等座最低价，但**只统计与选中车次同一对车站**的班次。
+    # 为什么不能全局取最低：上海→杭州的合并结果里混着「上海松江→杭州东」
+    # 的动车（44 元，折扣后甚至 27 元），而市区乘客实际走的是「上海虹桥→杭州东」
+    # （61 元起）。拿郊县小站的价当"上海→杭州 27 元"会严重误导，
+    # 而且会让「≤100 元选高铁」这条规则建立在一个假基准上。
+    same_pair = [
+        r for r in same_day
+        if str(r.get("from_station_name") or "") == str(first.get("from_station_name") or "")
+        and str(r.get("to_station_name") or "") == str(first.get("to_station_name") or "")
+    ]
+    prices = [p for p in (_parse_seat_prices(r).get("二等座") for r in same_pair) if p]
+    out["price"] = min(prices) if prices else None
+    out["price_station"] = (f"{first.get('from_station_name')}→"
+                            f"{first.get('to_station_name')}")
     out["ok"] = True
     return out
 
 
 def _rail_back(origin: str, city: str, back_date: str) -> dict:
     """回程：当日达的车次里，发车最晚的那趟（决定末日最晚几点得收）。"""
-    out: dict = {"ok": False, "reason": "", "out_last_depart": None, "back_desc": ""}
+    out: dict = {"ok": False, "reason": "", "out_last_depart": None,
+                 "back_desc": "", "early_filtered": False}
     try:
         datetime.strptime(back_date, "%Y-%m-%d")
     except ValueError:
@@ -1535,6 +1634,12 @@ def _rail_back(origin: str, city: str, back_date: str) -> dict:
     if not same_day:
         out["reason"] = f"{back_date} 没有当日达的回程车次"
         return out
+    same_day, all_early = _filter_by_depart(same_day)
+    out["early_filtered"] = all_early
+    if all_early:
+        # 全部在 07:00 前：不能拿凌晨车排窗口，直接降级（上层会按默认时刻排）
+        out["reason"] = f"{back_date} 的当日达回程车次全部在 07:00 前发车，未排时间窗"
+        return out
     last = max(same_day, key=lambda r: _hhmm_to_min(r.get("start_time")))
     out["out_last_depart"] = _hhmm_to_min(last.get("start_time"))
     out["back_desc"] = (f"{last.get('station_train_code')} "
@@ -1546,10 +1651,18 @@ def _rail_back(origin: str, city: str, back_date: str) -> dict:
 def _slow_overnight(origin: str, city: str, start_date: str) -> dict:
     """找「前一晚上车、第二天早上到」的夕发朝至车次。
 
-    用户明确要求：普速可以考虑前一天晚上上车、第二天到达。
+    用户明确要求：**普速**可以考虑前一天晚上上车、第二天到达。
     命中后首日从抵达时刻开始算，等于白捡一个白天。
+
+    两条硬约束（都是实测踩过的坑）：
+      1. **只认普速**（普快/快速/特快）。实测北京→西安的 D39 18:30→06:24
+         是动车动卧，硬卧 648 元；同一条线的 Z179 硬卧只要 272.5 元。
+         不过滤车型就会把 648 元的动卧当成"普速夕发朝至"报出去。
+      2. **必须能按硬卧计价**。用户要求夕发朝至一律按硬卧，
+         没有硬卧报价的车次就没法给出正确的价格，直接跳过。
     """
-    out: dict = {"ok": False, "reason": "", "arrive_min": None, "desc": ""}
+    out: dict = {"ok": False, "reason": "", "arrive_min": None, "desc": "",
+                 "price": None, "seat": "硬卧", "code": "", "depart": ""}
     try:
         prev = (datetime.strptime(start_date, "%Y-%m-%d")
                 - timedelta(days=1)).strftime("%Y-%m-%d")
@@ -1560,8 +1673,12 @@ def _slow_overnight(origin: str, city: str, start_date: str) -> dict:
     if not res.get("ok"):
         out["reason"] = res.get("reason") or "普速车次查询失败"
         return out
+
     best = None
+    seen_slow = 0
     for r in (res.get("rows") or []):
+        if str(r.get("train_class_name") or "").strip() not in SLOW_CLASSES:
+            continue
         if str(r.get("day_difference") or "0").strip() != "1":
             continue
         arrive = _hhmm_to_min(r.get("arrive_time"))
@@ -1569,15 +1686,33 @@ def _slow_overnight(origin: str, city: str, start_date: str) -> dict:
         if arrive is None or depart is None:
             continue
         # 夕发：晚上 18:00 后上车；朝至：次日 05:00–11:00 到
-        if depart >= 18 * 60 and 5 * 60 <= arrive <= 11 * 60:
-            if best is None or arrive < best[0]:
-                best = (arrive, r)
+        if not (depart >= 18 * 60 and 5 * 60 <= arrive <= 11 * 60):
+            continue
+        if not _depart_ok(r):
+            continue
+        seen_slow += 1
+        price = _berth_price(r)
+        if price is None:
+            # 没有硬卧报价：无法按硬卧计价，跳过这趟
+            continue
+        # 取最早到的；同到达时刻取便宜的，保证结果稳定
+        key = (arrive, price)
+        if best is None or key < best[0]:
+            best = (key, r, price)
+
     if best:
-        out.update(ok=True, arrive_min=best[0],
-                   desc=f"{best[1].get('station_train_code')} "
-                        f"{best[1].get('start_time')}→次日{best[1].get('arrive_time')}")
+        (arrive, price), row, price = best
+        code = row.get("station_train_code") or ""
+        out.update(
+            ok=True, arrive_min=arrive, price=price, code=code,
+            depart=str(row.get("start_time") or ""),
+            price_detail=f"硬卧 {price:.0f} 元/人",
+            desc=f"{code} {row.get('start_time')}→次日{row.get('arrive_time')}",
+        )
+    elif seen_slow:
+        out["reason"] = f"该线路有 {seen_slow} 趟夕发朝至普速车，但都没有硬卧报价"
     else:
-        out["reason"] = "该线路没有合适的夕发朝至普速车次"
+        out["reason"] = "该线路没有普速夕发朝至车次"
     return out
 
 
@@ -1628,8 +1763,18 @@ def _travel_window(origin: str, city: str, days: int, start_date: str,
     station_fwd, src_fwd = _station_minutes(city, "高铁")
     station_back, src_back = _station_minutes(origin, "高铁")
 
+    # 高铁便宜到 100 元以内就直接坐高铁：这个价位没必要为了省几十块
+    # 去比价、更没必要去睡一晚火车。自动/普速模式都先走这条判断。
+    # 用户**显式**指定 travel_mode="普速" 时仍尊重用户的选择。
+    cheap_hsr = bool(
+        mode in ("", "自动")
+        and go.get("ok")
+        and go.get("price") is not None
+        and go["price"] <= CHEAP_HSR_MAX
+    )
+
     # 普速优先找夕发朝至：能白捡一个白天
-    if mode in ("普速", "", "自动"):
+    if not cheap_hsr and mode in ("普速", "", "自动"):
         slow = _slow_overnight(origin, city, start_date)
         if slow.get("ok"):
             arrive = slow["arrive_min"] + station_fwd + 15
@@ -1637,11 +1782,14 @@ def _travel_window(origin: str, city: str, days: int, start_date: str,
             res["ok"] = True
             res["kind"] = "普速（夕发朝至）"
             res["lines"].append(
-                f"时间窗｜去程夕发朝至 {slow['desc']}，次日 "
+                f"时间窗｜去程夕发朝至 {slow['desc']}，"
+                f"按**硬卧 {slow['price']:.0f} 元/人**计价，次日 "
                 f"{_clock(slow['arrive_min'])} 到站，加站到市区 {station_fwd} 分钟"
                 f"（{src_fwd}），{_clock(res['first_start_min'])} 起排"
             )
             res["notes"].append("前一晚在车上过夜，等于多出第一天的白天")
+        elif mode == "普速":
+            res["notes"].append(slow.get("reason") or "未找到夕发朝至普速车次")
 
     if go.get("ok") and (mode == "高铁" or not res["ok"]):
         arrive = go["out_first_arrive"] + station_fwd + 15
@@ -1649,10 +1797,20 @@ def _travel_window(origin: str, city: str, days: int, start_date: str,
         res["first_start_min"] = max(DAY_START_MIN, min(arrive, 15 * 60))
         res["ok"] = True
         res["kind"] = "高铁"
+        price_txt = (
+            f"，二等座低至 {go['price']:.0f} 元/人"
+            f"（{go.get('price_station') or '同站'}，≤{CHEAP_HSR_MAX} 元，直接选高铁）"
+            if cheap_hsr else ""
+        )
         res["lines"].append(
-            f"时间窗｜去程 {go['out_desc']}，加站到市区 {station_fwd} 分钟"
+            f"时间窗｜去程 {go['out_desc']}{price_txt}，加站到市区 {station_fwd} 分钟"
             f"（{src_fwd}），{_clock(res['first_start_min'])} 起排"
         )
+        if cheap_hsr:
+            res["notes"].append(
+                f"高铁二等座最低 {go['price']:.0f} 元（≤{CHEAP_HSR_MAX} 元），"
+                f"按规则直接选高铁，不再比较其他方式"
+            )
     elif not res["ok"]:
         reason = go.get("reason") or "未取得去程车次"
         res["lines"].append(
@@ -2503,6 +2661,10 @@ class CompareTransport(Tool):
             "注：普速火车过夜车一律按**硬卧**计价，不用硬座；"
             "短途不跨夜才用硬座。票价只表示价格，不代表有票，购票前请自行确认余票。"
         )
+        lines.append(
+            f"注：所有车次均为 **{MIN_RAIL_DEPART_MIN // 60:02d}:00 之后出发**"
+            f"（凌晨车已过滤，按用户要求不排早于 7 点的车）。"
+        )
 
         # 推荐逻辑：按方式名取，避免 options 下标随增删错位
         def by_mode(name: str):
@@ -2514,10 +2676,15 @@ class CompareTransport(Tool):
         # 只在「轨道类」里比：人少看总成本，人多且中等距离考虑自驾
         rail_pool = [o for o in (high_speed, slow_rail) if o]
         best = min(rail_pool, key=lambda o: o["总价"] + o["门到门"] * 1.5) if rail_pool else options[0]
-        if people >= 3 and km < 600 and drive:
+        # 高铁人均单程 ≤ 100 元：直接选高铁，不再比价、也不考虑自驾。
+        # 便宜到这个程度，省下的钱不值得让人多花几小时或去开长途。
+        cheap_hsr = bool(high_speed and high_speed["人均"] <= CHEAP_HSR_MAX)
+        if cheap_hsr:
+            best = high_speed
+        elif people >= 3 and km < 600 and drive:
             best = drive
         # 极长途且普速明显不划算时，飞机更合理
-        if km > 1200 and plane and plane["总价"] < best["总价"]:
+        if not cheap_hsr and km > 1200 and plane and plane["总价"] < best["总价"]:
             best = plane
 
         lines.append("")
@@ -2525,6 +2692,11 @@ class CompareTransport(Tool):
             f"推荐：{best['方式']}（门到门约 {best['门到门'] / 60:.1f} 小时，"
             f"{people} 人单程 {best['总价']:.0f} 元，往返共 {best['总价'] * 2:.0f} 元）"
         )
+        if cheap_hsr:
+            lines.append(
+                f"（高铁二等座人均 {high_speed['人均']:.0f} 元，"
+                f"未超过 {CHEAP_HSR_MAX} 元，按规则直接选高铁）"
+            )
 
         # 口径说明要按「每一行实际的数据来源」来写，不能只看 rail 查询是否成功：
         # 有些线路能查到车次，但高铁没有二等座报价 / 没有普速车次，
@@ -2584,6 +2756,13 @@ class EstimateBudget(Tool):
                 "type": "number",
                 "description": "市内交通总额（元，整车）。传 plan_itinerary 返回的「景点间市内交通」，不填则按档次固定值估算",
             },
+            "ignore_transport": {
+                "type": "boolean",
+                "description": (
+                    "用户明确说不考虑往返交通时传 true。"
+                    "此时「交通（往返）」一栏记 0 元，不计入预算"
+                ),
+            },
         },
         "required": ["days"],
     }
@@ -2595,7 +2774,8 @@ class EstimateBudget(Tool):
     }
 
     def run(self, days: int, people: int = 2, level: str = "舒适",
-            transport: float = 0, tickets: float = 0, intra_city: float = 0) -> str:
+            transport: float = 0, tickets: float = 0, intra_city: float = 0,
+            ignore_transport: bool = False) -> str:
         days = max(1, int(_num(days, 3)))
         people = max(1, int(_num(people, 2)))
         plan = self.LEVELS.get(str(level).strip(), self.LEVELS["舒适"])
@@ -2607,12 +2787,18 @@ class EstimateBudget(Tool):
         given_intra = _num(intra_city, 0)
         local = given_intra if given_intra > 0 else plan["local"] * people * days
         ticket_total = _num(tickets, 150) * people
-        # transport 传的是"往返总额"；没传就按 500 元/人·单程 估算往返
+        # transport 传的是"往返总额"；没传就按 500 元/人·单程 估算往返。
+        # 用户明确说不考虑往返交通时记 0 —— 仍保留这一行，
+        # 因为 web_app / parse_budget_items 都按固定列结构读表格。
         given_transport = _num(transport, 0)
-        transport_total = given_transport if given_transport > 0 else 500 * people * 2
+        if ignore_transport:
+            transport_total, transport_basis = 0.0, "按用户要求不计往返交通"
+        else:
+            transport_total = given_transport if given_transport > 0 else 500 * people * 2
+            transport_basis = f"{people} 人往返"
 
         rows = [
-            ("交通（往返）", f"{people} 人往返", transport_total),
+            ("交通（往返）", transport_basis, transport_total),
             ("住宿", f"{rooms} 间 × {nights} 晚，{plan['hotel']} 元/间", hotel),
             ("餐饮", f"{plan['meal']} 元/人/天", meal),
             ("市内交通", "按行程景点间打车" if given_intra > 0 else f"{plan['local']} 元/人/天", local),
@@ -2711,8 +2897,8 @@ class PlanItinerary(Tool):
             "origin": {
                 "type": "string",
                 "description": (
-                    "出发城市。填了才会排「交通时间窗」：首日按抵达时刻起排、"
-                    "末日按发车时刻前收。用户没说从哪出发就留空"
+                    "出发城市。留空时按默认出发地（北京）排时间窗；"
+                    "首日按抵达时刻起排、末日按发车时刻前收"
                 ),
             },
             "start_date": {
@@ -2723,8 +2909,15 @@ class PlanItinerary(Tool):
                 "type": "string",
                 "description": (
                     "去程交通方式：飞机 / 高铁 / 普速。留空表示自动"
-                    "（先找夕发朝至普速，再按高铁当日达）。"
+                    "（高铁二等座≤100 元时直接选高铁，否则先找夕发朝至普速）。"
                     "用户说「坐飞机去」就填飞机，说「坐高铁」就填高铁"
+                ),
+            },
+            "ignore_transport": {
+                "type": "boolean",
+                "description": (
+                    "用户明确说「不考虑出发地/往返交通」时传 true。"
+                    "此时不排时间窗，每天固定 09:00 出发"
                 ),
             },
         },
@@ -2740,7 +2933,7 @@ class PlanItinerary(Tool):
     def run(self, city: str, days: int, pace: str = "舒适", tags: str = "",
             must_visit: str = "", exclude: str = "", max_spots: int = 0,
             origin: str = "", start_date: str = "",
-            travel_mode: str = "") -> str:
+            travel_mode: str = "", ignore_transport: bool = False) -> str:
         days = max(1, int(_num(days, 3)))
         rule = dict(self.PACE.get(str(pace).strip(), self.PACE["舒适"]))
         # 用户是否**显式**限制过每天景点数。这决定了下午补位和晚间能不能多排：
@@ -2756,12 +2949,28 @@ class PlanItinerary(Tool):
         wanted = _split_tags(tags)
         banned = {x.strip() for x in _split_tags(exclude) if x.strip()}
 
-        # 交通时间窗：只在用户给了出发地时才算
-        win = _travel_window(origin.strip(), city.strip(), days,
+        # 交通时间窗。三种情形：
+        #   ① 用户明确说不管往返交通 → 不算窗口，每天 09:00–20:00
+        #   ② 用户给了出发地        → 按他说的算
+        #   ③ 没说出发地            → 按默认出发地（北京）算
+        # 没填出发地就完全不排窗口，会让"默认北京"这条规则失效，
+        # 所以这里用 DEFAULT_ORIGIN 兜底，而不是保留空白。
+        if ignore_transport:
+            effective_origin = ""
+        else:
+            effective_origin = origin.strip() or DEFAULT_ORIGIN
+            # 出发地就是目的地（例如默认北京、目的地也是北京）→ 不存在城际交通
+            if effective_origin == city.strip():
+                effective_origin = ""
+
+        win = _travel_window(effective_origin, city.strip(), days,
                              (str(start_date).strip() or default_train_date()),
                              travel_mode.strip())
-        first_start = win["first_start_min"] if origin.strip() else DAY_START_MIN
-        last_end = win["last_end_min"] if origin.strip() else EVENING_CAP_MIN
+        first_start = win["first_start_min"] if effective_origin else DAY_START_MIN
+        last_end = win["last_end_min"] if effective_origin else EVENING_CAP_MIN
+        if ignore_transport:
+            win["lines"] = []
+            win["notes"].append("按用户要求不考虑出发地与往返交通，每天 09:00 起排")
 
         rows = [r for r in _read_csv("spots.csv") if r["城市"].strip() == city.strip()]
         if not rows:
@@ -3154,10 +3363,10 @@ class PlanItinerary(Tool):
 
             move_text = f"，含路上约 {move_minutes} 分钟" if transfers else ""
             lines.append(f"### Day{i}｜{'、'.join(sorted(areas)) if areas else '你指定的地点'}")
-            # 交通时间窗：只在用户给了出发地时出现，且不放进 ### 标题里
+            # 交通时间窗：只在有有效出发地时出现，且不放进 ### 标题里
             # （parse_first_area 靠 `### Day1｜` 那条正则取区域，标题不能加料）
             d_start, d_end_limit = _day_bounds(i - 1)
-            if win["lines"] and (i == 1 or i == days):
+            if effective_origin and win["lines"] and (i == 1 or i == days):
                 for w in win["lines"]:
                     if i == 1 and "去程" in w:
                         lines.append(w)
@@ -3427,12 +3636,15 @@ class PlanItinerary(Tool):
             "city": city,
             "days": len(itinerary),
             "travel": {
-                "origin": origin.strip(),
+                "origin": effective_origin,
+                "default_origin": (not origin.strip() and not ignore_transport),
+                "ignored": bool(ignore_transport),
                 "start_date": (str(start_date).strip() or default_train_date())
-                if origin.strip() else "",
+                if effective_origin else "",
                 "mode": win.get("kind", ""),
                 "lines": win.get("lines", []),
-            } if origin.strip() else None,
+                "notes": win.get("notes", []),
+            } if effective_origin or ignore_transport else None,
             "day_list": [_day_json(i, day) for i, day in enumerate(itinerary)],
         })
         return "\n".join(lines)
