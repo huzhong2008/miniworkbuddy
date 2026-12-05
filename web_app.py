@@ -3531,6 +3531,25 @@ class Handler(BaseHTTPRequestHandler):
         local = peer.startswith("127.") or peer == "::1" or peer == "localhost"
         return peer or "unknown", not local
 
+    def _read_body(self) -> bytes:
+        """无条件把请求体读干净。
+
+        早退分支（404 / 403 / shutdown）以前不读 body，长连接下残留的 body
+        会被当成下一个请求的请求行 —— 轻则 400/501 让「开始规划」失败，
+        重则把上一个请求里的 {"api_key": ...} 原样回显到错误页上。
+        所以一进来先读完，后面任何分支提前返回都安全。
+        """
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length <= 0:
+            return b""
+        try:
+            return self.rfile.read(length)
+        except Exception:
+            return b""
+
     def _send(self, code: int, body: bytes, ctype: str = "text/plain; charset=utf-8"):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -3702,6 +3721,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         """接收界面上的「选择大模型」，以及停止服务的「退出」。"""
         parsed = urlparse(self.path)
+        # 必须放在所有 return 之前：否则早退分支会把未读的 body 留在 socket 里，
+        # 长连接下污染下一个请求（详见 _read_body 的说明）。
+        raw_body = self._read_body()
         if parsed.path not in ("/config", "/models", "/profile", "/history/delete",
                                "/history/clear", "/shutdown"):
             return self._send(404, b"not found")
@@ -3731,9 +3753,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403, body.encode("utf-8"), "application/json; charset=utf-8")
 
         try:
-            length = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(length).decode("utf-8") if length else "{}"
-            payload = json.loads(raw or "{}")
+            payload = json.loads(raw_body.decode("utf-8") or "{}")
+            if not isinstance(payload, dict):
+                payload = {}
         except Exception as exc:
             body = json.dumps({"ok": False, "error": f"请求格式错误：{exc}"}, ensure_ascii=False)
             return self._send(400, body.encode("utf-8"), "application/json; charset=utf-8")
