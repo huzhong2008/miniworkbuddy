@@ -42,6 +42,69 @@ OUTPUT = ROOT / "output"
 ENV_FILE = ROOT / ".env"
 PORT = 8000
 
+# ---------------- 免费体验额度（保护站长的 Key） ----------------
+# 设计前提：
+#   1. Key 只存在服务端 .env 与进程内存里，任何接口都不回传明文（config_status 只给首尾几位）
+#   2. 远程访客可以用站长额度体验真模型，但有硬上限，防止被刷爆
+#   3. 内网穿透（cloudflared 等）会把请求转成本机，所以判断"是否远程"要看转发头
+QUOTA_FILE = ROOT / "data" / "quota.json"
+QUOTA_PER_IP = 3        # 每个 IP 每天可免费用几次真模型
+QUOTA_GLOBAL = 50       # 每天全局硬上限（保护钱包的最后一道闸）
+REMOTE_MAX_STEPS = 10   # 远程访客单次最多走几步（比本机 18 步省 token）
+
+
+def _today() -> str:
+    return time.strftime("%Y-%m-%d")
+
+
+def _load_quota() -> dict:
+    """按天重置的配额文件；损坏或跨天就当作全新的一天。"""
+    try:
+        data = json.loads(QUOTA_FILE.read_text(encoding="utf-8"))
+        if data.get("date") != _today():
+            raise ValueError("跨天重置")
+        data.setdefault("ips", {})
+        data["total"] = int(data.get("total", 0))
+        return data
+    except Exception:
+        return {"date": _today(), "total": 0, "ips": {}}
+
+
+def _save_quota(data: dict) -> None:
+    try:
+        QUOTA_FILE.parent.mkdir(parents=True, exist_ok=True)
+        QUOTA_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def quota_state(ident: str) -> dict:
+    data = _load_quota()
+    used = int(data["ips"].get(ident, 0))
+    return {
+        "per_ip_limit": QUOTA_PER_IP,
+        "used": used,
+        "left": max(0, QUOTA_PER_IP - used),
+        "global_left": max(0, QUOTA_GLOBAL - int(data["total"])),
+    }
+
+
+def consume_quota(ident: str) -> tuple[bool, str]:
+    """扣一次额度；返回 (是否放行, 拒绝原因)。"""
+    data = _load_quota()
+    used = int(data["ips"].get(ident, 0))
+    if int(data["total"]) >= QUOTA_GLOBAL:
+        return False, "今天的全局免费体验额度已用完，明天再来，或在「选择大模型」里填自己的 Key"
+    if used >= QUOTA_PER_IP:
+        return False, (
+            f"你今天 {QUOTA_PER_IP} 次免费体验已用完。"
+            "可以改用「离线模拟模式」，或在「选择大模型」里填自己的 Key"
+        )
+    data["ips"][ident] = used + 1
+    data["total"] = int(data["total"]) + 1
+    _save_quota(data)
+    return True, ""
+
 # 离线演示的预存结果（scripts/record_demo.py 录的）
 DEMO_DIR = ROOT / "data" / "demo"
 
@@ -1854,6 +1917,9 @@ PAGE_V2 = """
   .chip:hover{border-color:rgba(59,130,246,.6);color:#dceaff;background:rgba(59,130,246,.12)}
 
   .controls{display:flex;align-items:center;gap:16px;margin-top:16px}
+  .quota{font-size:12px;color:#8ea3bd;margin-left:2px}
+  .quota.ok{color:#86efac}
+  .quota.warn{color:#fca5a5}
   .switch{display:flex;align-items:center;gap:9px;font-size:13px;color:#c6d5e8;cursor:pointer}
   .track{
     width:44px;height:24px;border-radius:999px;background:rgba(255,255,255,.16);
@@ -2184,6 +2250,7 @@ PAGE_V2 = """
           <span class="track"></span>
           <span>离线模拟模式</span>
         </label>
+        <span id="quotaHint" class="quota"></span>
         <button class="primary" id="run">开始规划</button>
       </div>
     </section>
@@ -2988,6 +3055,7 @@ function startRun(explicitTask, refId) {
     } else if (ev.kind === 'done') {
       stopTimer();
       setState('result');
+      refreshQuota();
       $('processCard').open = false;
       // 方案文档默认折叠，用户点开时才解析（省一次 docx 解析）
       $('docCard').open = false;
@@ -3180,6 +3248,25 @@ loadHistory();
 setState('input');
 
 {{ABOUT_JS}}
+
+/* ---------------- 免费体验额度 ---------------- */
+function refreshQuota() {
+  const el = document.getElementById('quotaHint');
+  if (!el) { return; }
+  fetch('/quota').then(function (r) { return r.json(); }).then(function (d) {
+    if (!d.remote) {
+      el.textContent = '本机使用：不限次数';
+      el.className = 'quota';
+    } else if (d.left > 0) {
+      el.textContent = '免费体验剩余 ' + d.left + ' 次';
+      el.className = 'quota ok';
+    } else {
+      el.textContent = '今日免费次数已用完，可填自己的 Key 或改用离线模式';
+      el.className = 'quota warn';
+    }
+  }).catch(function () {});
+}
+refreshQuota();
 </script>
 </body>
 </html>
@@ -3415,6 +3502,25 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # 少打点日志
         pass
 
+    def _client_ip(self) -> tuple[str, bool]:
+        """返回 (用于计额的标识, 是否远程访问)。
+
+        内网穿透（cloudflared / pinggy 等）会把外部请求转成本机连接，
+        所以只看 client_address 会把所有人都当成本机。必须先看转发头：
+          CF-Connecting-IP  ← Cloudflare Tunnel
+          X-Forwarded-For   ← 通用反代
+        只有在既没有转发头、对端又是回环地址时，才认为"本机使用"。
+        """
+        cf = (self.headers.get("CF-Connecting-IP") or "").strip()
+        if cf:
+            return cf, True
+        xff = (self.headers.get("X-Forwarded-For") or "").strip()
+        if xff:
+            return xff.split(",")[0].strip(), True
+        peer = self.client_address[0] if self.client_address else ""
+        local = peer.startswith("127.") or peer == "::1" or peer == "localhost"
+        return peer or "unknown", not local
+
     def _send(self, code: int, body: bytes, ctype: str = "text/plain; charset=utf-8"):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -3453,6 +3559,14 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/profile":
             body = json.dumps(load_profile(), ensure_ascii=False).encode("utf-8")
+            return self._send(200, body, "application/json; charset=utf-8")
+
+        if path == "/quota":
+            ident, remote = self._client_ip()
+            state = quota_state(ident)
+            state["remote"] = remote
+            state["global_limit"] = QUOTA_GLOBAL
+            body = json.dumps(state, ensure_ascii=False).encode("utf-8")
             return self._send(200, body, "application/json; charset=utf-8")
 
         if path == "/about":
@@ -3596,6 +3710,16 @@ class Handler(BaseHTTPRequestHandler):
             )
             return self._send(403, body.encode("utf-8"), "application/json; charset=utf-8")
 
+        # 远程访客一律不能改模型配置 / 删存档：站长自己的 Key 与历史不能被外部动到。
+        # 与上面那层（需手动设 MINIWORKBUDDY_DEMO=1）叠加，形成默认安全。
+        _ident, _remote = self._client_ip()
+        if _remote and parsed.path in ("/config", "/models", "/history/clear", "/history/delete"):
+            body = json.dumps(
+                {"ok": False, "error": "远程访问：该操作已禁用（只能在本机修改）"},
+                ensure_ascii=False,
+            )
+            return self._send(403, body.encode("utf-8"), "application/json; charset=utf-8")
+
         try:
             length = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(length).decode("utf-8") if length else "{}"
@@ -3683,6 +3807,16 @@ class Handler(BaseHTTPRequestHandler):
         profile = load_profile()
         preferences = list(profile.get("tags") or []) + list(profile.get("custom") or [])
 
+        # 免费体验额度：远程访客用站长 Key 跑真模型时扣次；本机不限。
+        # 拒绝时不进入主循环，直接把原因推给前端（并把剩余次数一起带上）。
+        ident, remote = self._client_ip()
+        quota_error = ""
+        if mode != "mock" and remote and not demo_data:
+            ok, reason = consume_quota(ident)
+            if not ok:
+                quota_error = reason
+        max_steps = REMOTE_MAX_STEPS if remote else 18
+
         started = __import__("time").time()
 
         self.send_response(200)
@@ -3703,7 +3837,10 @@ class Handler(BaseHTTPRequestHandler):
                     pass
 
         try:
-            if mode == "mock":
+            if quota_error:
+                # 超额：不发模型请求，直接把原因推给前端
+                emit("error", {"message": quota_error, "quota": quota_state(ident)})
+            elif mode == "mock":
                 from llm.client import MockLLM
                 llm = MockLLM(raw_task)
                 if demo_data:
@@ -3718,8 +3855,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 from llm.client import LLMClient
                 llm = LLMClient()
-            run_agent(raw_task if demo_data else task, llm, emit=emit,
-                      history=history_msgs, preferences=preferences)
+            if not quota_error:
+                run_agent(raw_task if demo_data else task, llm, emit=emit, max_steps=max_steps,
+                          history=history_msgs, preferences=preferences)
         except Exception as exc:  # 任何异常都反馈给前端，页面不会卡住
             emit("error", {"message": f"{type(exc).__name__}: {exc}"})
         finally:
