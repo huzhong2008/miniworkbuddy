@@ -54,7 +54,7 @@ QUOTA_GLOBAL = 50       # 每天全局硬上限（保护钱包的最后一道闸
 # 一次完整流程要 10 个工具调用（含 export_docx），10 步刚好卡在边缘，
 # 中途失败重试一次就会在导出前被截断；留 6 步余量，正常任务都能走完。
 # 可用环境变量调整，方便演示时临时放开。
-REMOTE_MAX_STEPS = int(__import__("os").getenv("MINIWORKBUDDY_REMOTE_STEPS", "16"))
+REMOTE_MAX_STEPS = int(__import__("os").getenv("MINIWORKBUDDY_REMOTE_STEPS", "18"))
 
 
 def _today() -> str:
