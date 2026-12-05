@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import csv
 import io
+import json
 import re
 import sys
 from collections import Counter, defaultdict
@@ -31,7 +32,8 @@ sys.path.insert(0, str(ROOT))
 from tools import spot_traits  # noqa: E402
 from tools.registry import run_tool  # noqa: E402
 from tools.travel_tools import (  # noqa: E402
-    EVENING_CAP_MIN, EVENING_CATEGORIES, SLOT_ORDER, _clock, _day_schedule,
+    DAY_START_MIN, DINNER_WINDOW, EVENING_CAP_MIN, EVENING_CATEGORIES,
+    LUNCH_WINDOW, REST_EXTRA_MIN, SLOT_ORDER, _clock,
 )
 
 SPOTS = ROOT / "data" / "spots.csv"
@@ -112,21 +114,26 @@ def verify_gb() -> None:
 
 # ---------------------------------------------------------------- 排程
 
-def parse_days(text: str) -> list[dict]:
+def parse_days(text: str, city: str = "") -> list[dict]:
     """把 plan_itinerary 的文字输出解析成结构化数据。
 
     注意必须能在"每日行程"结束后及时收尾：后面还有美食表和合计行，
     它们同样是 Markdown 表格，不加区分地读会把「东坡肉」当成景点。
+
+    events 里除了 spot，还包括从 `· HH:MM-HH:MM 午饭/晚饭/休息` 解析出的
+    时间块——这样"有没有吃饭、有没有留休息"可以被真正断言，
+    而不是只看文字里提没提。
     """
     days: list[dict] = []
     cur: dict | None = None
-    # 一级标题（## 而不是 ###）出现就说明每日行程段结束了，后面是美食/合计
     STOP_PREFIX = ("门票合计约", "门票置信度", "景点间市内交通", "时间轴图已生成",
-                   "提示：", "已排除", "未安排的景点")
+                   "已排除", "未安排的景点")
+    EVENT_RE = re.compile(r"^·\s*(\d{2}):(\d{2})-(\d{2}):(\d{2})\s*(.+)$")
     for line in text.splitlines():
         s = line.strip()
         if s.startswith("### Day"):
-            cur = {"title": s, "spots": [], "stamina": "", "end": "", "reason": ""}
+            cur = {"title": s, "spots": [], "stamina": "", "end": "", "reason": "",
+                   "events": []}
             days.append(cur)
             continue
         if s.startswith("## "):
@@ -142,6 +149,18 @@ def parse_days(text: str) -> list[dict]:
             cur["stamina"] = m.group(1)
             cur["end"] = m.group(2)
             continue
+        # `· 12:00-13:15 午饭` / `· 18:00-19:15 晚饭在「X」游览时解决`
+        em = EVENT_RE.match(s)
+        if em:
+            h1, m1, h2, m2, label = em.groups()
+            kind = "lunch" if "午饭" in label else (
+                "dinner" if "晚饭" in label else ("rest" if "休息" in label else "other"))
+            cur["events"].append({
+                "kind": kind, "label": label,
+                "start": int(h1) * 60 + int(m1),
+                "end": int(h2) * 60 + int(m2),
+            })
+            continue
         if s.startswith("排程理由｜"):
             cur["reason"] = s
             continue
@@ -152,7 +171,78 @@ def parse_days(text: str) -> list[dict]:
             if len(cells) >= 3:
                 cur["spots"].append({"name": cells[0].lstrip("★ "), "slot": cells[1],
                                      "minutes": cells[2]})
+                cur["events"].append({"kind": "spot", "label": cells[0],
+                                      "start": None, "end": None})
+    # 用「体力：… 预计 HH:MM 结束」反推景点事件的相对位置：
+    # 无法从文本还原精确时刻，所以只断言"有没有"和"数量对不对"，
+    # 精确时刻的断言放到直接调 _day_timeline 的单元检查里。
+    for d in days:
+        spot_ev = [e for e in d["events"] if e["kind"] == "spot"]
+        d["spot_count"] = len(spot_ev)
     return days
+
+
+def verify_gap() -> None:
+    """量化「下午空不空」：结束时刻分桶 + 窗口利用率。
+
+    这是本轮改动的核心指标。改动前 16 城 × 3 天实测：
+      <13:00 3 天(6%)｜13-15 16 天(33%)｜15-17 12 天(25%)｜17-19 2 天(4%)｜≥19 15 天(31%)
+      窗口利用率 65%
+    目标是「15:00 前结束」的占比压到 15% 以下。
+    """
+    from tools.travel_tools import DAY_START_MIN, EVENING_CAP_MIN
+
+    cities = ["杭州", "北京", "西安", "成都", "上海", "青岛", "武汉", "南京",
+              "厦门", "长沙", "郑州", "苏州", "重庆", "大连", "宁波", "济南"]
+    ends = []
+    for city in cities:
+        text = run_tool("plan_itinerary", {"city": city, "days": 3, "pace": "舒适"})
+        if text.startswith("[错误]"):
+            continue
+        for d in parse_days(text):
+            if d["end"]:
+                hh, mm = map(int, d["end"].split(":"))
+                ends.append(hh * 60 + mm)
+    if not ends:
+        check(False, "统计窗口利用率时没有拿到任何行程")
+        return
+
+    buckets = {"<13:00": 0, "13:00-15:00": 0, "15:00-17:00": 0,
+               "17:00-19:00": 0, ">=19:00": 0}
+    for e in ends:
+        if e < 13 * 60:
+            buckets["<13:00"] += 1
+        elif e < 15 * 60:
+            buckets["13:00-15:00"] += 1
+        elif e < 17 * 60:
+            buckets["15:00-17:00"] += 1
+        elif e < 19 * 60:
+            buckets["17:00-19:00"] += 1
+        else:
+            buckets[">=19:00"] += 1
+
+    total = len(ends)
+    print(f"  共 {total} 天")
+    for k, v in buckets.items():
+        print(f"    {k:<14}{v:>3} 天  ({v / total:.0%})")
+
+    usable = EVENING_CAP_MIN - DAY_START_MIN
+    avg = sum(e - DAY_START_MIN for e in ends) / total
+    print(f"  窗口利用率：平均占用 {avg:.0f} 分钟 / 可用 {usable} 分钟 = {avg / usable:.0%}")
+
+    early = (buckets["<13:00"] + buckets["13:00-15:00"]) / total
+    check(early < 0.15, f"15:00 前结束的占比 {early:.0%}，超过 15% 的目标")
+    check(avg / usable >= 0.80, f"窗口利用率只有 {avg / usable:.0%}，低于 80% 的目标")
+
+
+def load_json_days() -> list[dict]:
+    """读 output/itinerary.json 的 day_list。读不到返回空列表。"""
+    path = ROOT / "output" / "itinerary.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data.get("day_list") or []
+    except Exception:
+        return []
 
 
 def verify_plans() -> None:
@@ -174,6 +264,8 @@ def verify_plans() -> None:
             continue
         parsed = parse_days(text)
         check(len(parsed) > 0, f"{city} {days}天：解析不出任何 Day 段落")
+        # 工具每次运行都会覆盖 output/itinerary.json，所以此刻读到的就是这组城市的结构化结果
+        json_days = load_json_days()
 
         for idx, d in enumerate(parsed, start=1):
             # 规则 2 + 规则 3 的硬门控：18:00 后不能出现非夜间类景点。
@@ -194,6 +286,35 @@ def verify_plans() -> None:
                 hh, mm = map(int, end.split(":"))
                 check(hh * 60 + mm <= EVENING_CAP_MIN,
                       f"{city} Day{idx} 结束时间 {end} 超过 20:00")
+
+            # 吃饭与休息：直接读 output/itinerary.json —— 它是 _day_timeline 的原样输出，
+            # 比解析文字可靠（文字里的饭点行只是给人看的）。
+            jd = json_days[idx - 1] if idx - 1 < len(json_days) else None
+            if jd:
+                meals = jd.get("meals") or []
+                meal_kinds = {m["kind"] for m in meals}
+                spots_j = jd.get("spots") or []
+                first_start = jd.get("first_spot_start") or 0
+                last_end = jd.get("last_spot_end") or 0
+                if spots_j:
+                    # 只有当天的活动**真的跨过**饭点时才要求有那顿饭。
+                    # 一个 09:00–10:30 的短日没有午饭是正常的，不能判成错。
+                    if first_start <= LUNCH_WINDOW[1] and last_end >= LUNCH_WINDOW[0]:
+                        check("lunch" in meal_kinds,
+                              f"{city} Day{idx} 跨午饭时段（{first_start}-{last_end}）却没有午饭")
+                    if first_start <= DINNER_WINDOW[1] and last_end >= DINNER_WINDOW[0]:
+                        check("dinner" in meal_kinds,
+                              f"{city} Day{idx} 跨晚饭时段（{first_start}-{last_end}）却没有晚饭")
+                # 重体力日：景点之间必须留休息
+                if jd.get("stamina") == "偏重" and len(spots_j) >= 2:
+                    rests = jd.get("rests") or []
+                    check(len(rests) == len(spots_j) - 1,
+                          f"{city} Day{idx} 重体力日有 {len(spots_j)} 个景点，"
+                          f"但只有 {len(rests)} 段休息（应为 {len(spots_j) - 1}）")
+                # 结束时刻不得晚于 20:00
+                if jd.get("end_minute"):
+                    check(jd["end_minute"] <= EVENING_CAP_MIN,
+                          f"{city} Day{idx} end_minute={jd['end_minute']} 超过 20:00")
 
             # 规则 4：前一天偏重、后一天也偏重时，必须给出说明
             if idx >= 2:
@@ -240,16 +361,22 @@ def main() -> int:
     ap.add_argument("--data", action="store_true", help="只查 spots.csv 的三列")
     ap.add_argument("--gb", action="store_true", help="只查类别与国标的对应关系")
     ap.add_argument("--plans", action="store_true", help="只跑行程校验（默认行为）")
+    ap.add_argument("--gap", action="store_true",
+                    help="只统计下午空档：结束时刻分桶 + 窗口利用率")
     args = ap.parse_args()
 
-    only = args.data or args.gb or args.plans
+    only = args.data or args.gb or args.plans or args.gap
     if not only or args.data:
         verify_data()
         print()
     if not only or args.gb:
         verify_gb()
         print()
-    if not only or args.plans:
+    if args.gap:
+        print("统计下午空档（16 城 × 3 天）")
+        verify_gap()
+        print()
+    if (not only and not args.gap) or args.plans:
         verify_plans()
         print()
 

@@ -45,6 +45,41 @@ EVENING_CAP_MIN = 20 * 60       # 晚间最晚收在 20:00
 EVENING_CATEGORIES = frozenset(spot_traits.EVENING_CATEGORIES)
 SLOT_ORDER = spot_traits.SLOTS    # 上午 → 白天 → 午后 → 晚上
 
+# ---- 吃饭 ----
+#
+# 早饭不占时间轴：用户默认 09:00 前自行解决，这条只写在输出里提示一句。
+# 午饭/晚饭要真的占时间，否则"约 5 小时"里其实没算吃饭，
+# 用户照着走会发现在外面多花了一个多小时。
+#
+# 窗口做成软约束：只在游标**恰好落进**窗口时插一顿，不做"必须 12:00 吃饭"的硬断言。
+# 用户明确说过"吃饭时间可以灵活调整，不必十分严格"。
+LUNCH_WINDOW = (11 * 60 + 30, 14 * 60)      # 11:30–14:00
+DINNER_WINDOW = (17 * 60 + 30, 19 * 60 + 30)  # 17:30–19:30
+MEAL_MINUTES = 75                            # 1~1.5 小时，取中值
+BREAKFAST_NOTE = "早饭 09:00 前自行解决"
+
+# 在某些地点吃饭时，不另插饭点，而是原地延长该景点的游览时长。
+# 用户要求：晚饭时若正在景区/夜市/商业街，明确标注"在此解决"。
+DINE_IN_CATEGORIES = frozenset({"商业街区", "夜景夜市"})
+
+# ---- 下午补位 ----
+#
+# 实测 16 城 × 3 天，39% 的日子 15:00 前就结束了，窗口只用了 65%。
+# 根因是每天景点数被硬卡在 3 个，下午再空也不加。
+FILL_UNTIL_MIN = 17 * 60 + 30   # 结束早于 17:30 就继续补景点
+FILL_EXTRA_SPOTS = 2            # 未显式限制时，比 PACE 默认值最多多排几个
+
+# ---- 重体力日 ----
+#
+# 当天有「需要体力」的景点时，每次景点间转移后多留休息。
+REST_EXTRA_MIN = 30
+
+# ---- 交通时间窗 ----
+STATION_TRANSFER_CSV = DATA / "station_transit.csv"
+STATION_TRANSFER_DEFAULT = {"高铁": 45, "飞机": 60}   # 站点接驳兜底（分钟）
+AIRPORT_BLOCK_OUT = (0, 12 * 60)        # 飞机：首日上午留空 00:00–12:00
+AIRPORT_BLOCK_BACK = (13 * 60, 24 * 60)  # 飞机：末日 13:00 后留空
+
 
 def _dump_json(name: str, payload: dict) -> None:
     """把结构化结果写进 output/，供界面侧栏读取（失败不影响主流程）。"""
@@ -1405,6 +1440,36 @@ def _clock(minutes: float) -> str:
     return f"{total // 60:02d}:{total % 60:02d}"
 
 
+def _station_minutes(city: str, kind: str) -> tuple[int, str]:
+    """车站/机场 ↔ 市区的接驳分钟数。返回 (分钟, 来源)。
+
+    数据优先用 data/station_transit.csv（scripts/fill_station_transit.py 生成的
+    高德算路结果）；没有就用默认值，并如实标注"默认估算"，
+    免得输出的时间窗让人误以为是实测。
+    """
+    try:
+        from . import station_transit
+
+        return station_transit.lookup(city, kind)
+    except Exception:
+        return STATION_TRANSFER_DEFAULT.get(kind, 45), "默认估算"
+
+
+def _hhmm_to_min(text) -> int | None:
+    """"07:10" -> 430。解析不出来返回 None。"""
+    raw = str(text or "").strip()
+    if ":" not in raw:
+        return None
+    try:
+        hh, mm = raw.split(":")[:2]
+        h, m = int(hh), int(mm)
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= h <= 24 and 0 <= m < 60):
+        return None
+    return h * 60 + m
+
+
 def _slot_sort_key(spot: dict) -> tuple:
     """当日排序键：时段优先，同时段内最费时的排最前。
 
@@ -1421,39 +1486,362 @@ def _slot_sort_key(spot: dict) -> tuple:
     return (rank, heavy_first, -(spot.get("_minutes") or 0), spot.get("名称") or "")
 
 
-def _day_schedule(day: list[dict],
-                  evening_start_at: int | None = None) -> tuple[list[dict], float]:
-    """算出一天里每个景点的起止时刻，返回 (明细, 当天结束分钟数)。
+def _rail_legs(origin: str, city: str, start_date: str) -> dict:
+    """查去程车次，给排程算「首日几点能开始」。
 
-    明细每项形如 {"spot": 景点, "start": 分钟, "end": 分钟, "transfer": 上一站来这里的分钟}。
-
-    为什么必须只有这一份计算：文字输出、晚间门控、时间轴图三处都要知道"几点到几点"。
-    以前每处各算各的，图上写着 18:40 结束、文字里却说"约 5 小时"，对不上也没人发现。
-
-    evening_start_at：晚间景点从这里开始，而不是紧接白天。默认 None 表示"全部挤在一起"
-    （画的图就是这种情况）；排程判断"能不能排进晚间"时传 EVENING_START_MIN。
+    只认 day_difference == "0" 的车次（当日出发当日抵达）——用户明确要求
+    「要求当日出发当日抵达」。夕发朝至的普速另走 _slow_overnight()。
     """
-    items: list[dict] = []
-    cursor = float(DAY_START_MIN)
+    out: dict = {"ok": False, "reason": "", "out_first_arrive": None, "out_desc": ""}
+    try:
+        datetime.strptime(start_date, "%Y-%m-%d")
+    except ValueError:
+        out["reason"] = f"日期格式应为 YYYY-MM-DD，收到「{start_date}」"
+        return out
+
+    go = _rail_query(origin, city, start_date, "二等座", 1)
+    if not go.get("ok"):
+        out["reason"] = go.get("reason") or "去程车次查询失败"
+        return out
+    same_day = [r for r in (go.get("rows") or [])
+                if str(r.get("day_difference") or "0").strip() == "0"
+                and _hhmm_to_min(r.get("arrive_time")) is not None]
+    if not same_day:
+        out["reason"] = f"{start_date} 没有当日达的车次"
+        return out
+    first = min(same_day, key=lambda r: _hhmm_to_min(r.get("arrive_time")))
+    out["out_first_arrive"] = _hhmm_to_min(first.get("arrive_time"))
+    out["out_desc"] = (f"{first.get('station_train_code')} "
+                       f"{first.get('start_time')}→{first.get('arrive_time')}")
+    out["ok"] = True
+    return out
+
+
+def _rail_back(origin: str, city: str, back_date: str) -> dict:
+    """回程：当日达的车次里，发车最晚的那趟（决定末日最晚几点得收）。"""
+    out: dict = {"ok": False, "reason": "", "out_last_depart": None, "back_desc": ""}
+    try:
+        datetime.strptime(back_date, "%Y-%m-%d")
+    except ValueError:
+        out["reason"] = f"日期格式应为 YYYY-MM-DD，收到「{back_date}」"
+        return out
+    back = _rail_query(city, origin, back_date, "二等座", 1)
+    if not back.get("ok"):
+        out["reason"] = back.get("reason") or "回程车次查询失败"
+        return out
+    same_day = [r for r in (back.get("rows") or [])
+                if str(r.get("day_difference") or "0").strip() == "0"
+                and _hhmm_to_min(r.get("start_time")) is not None]
+    if not same_day:
+        out["reason"] = f"{back_date} 没有当日达的回程车次"
+        return out
+    last = max(same_day, key=lambda r: _hhmm_to_min(r.get("start_time")))
+    out["out_last_depart"] = _hhmm_to_min(last.get("start_time"))
+    out["back_desc"] = (f"{last.get('station_train_code')} "
+                        f"{last.get('start_time')}→{last.get('arrive_time')}")
+    out["ok"] = True
+    return out
+
+
+def _slow_overnight(origin: str, city: str, start_date: str) -> dict:
+    """找「前一晚上车、第二天早上到」的夕发朝至车次。
+
+    用户明确要求：普速可以考虑前一天晚上上车、第二天到达。
+    命中后首日从抵达时刻开始算，等于白捡一个白天。
+    """
+    out: dict = {"ok": False, "reason": "", "arrive_min": None, "desc": ""}
+    try:
+        prev = (datetime.strptime(start_date, "%Y-%m-%d")
+                - timedelta(days=1)).strftime("%Y-%m-%d")
+    except ValueError:
+        out["reason"] = f"日期格式应为 YYYY-MM-DD，收到「{start_date}」"
+        return out
+    res = _rail_query(origin, city, prev, "二等座", 1)
+    if not res.get("ok"):
+        out["reason"] = res.get("reason") or "普速车次查询失败"
+        return out
+    best = None
+    for r in (res.get("rows") or []):
+        if str(r.get("day_difference") or "0").strip() != "1":
+            continue
+        arrive = _hhmm_to_min(r.get("arrive_time"))
+        depart = _hhmm_to_min(r.get("start_time"))
+        if arrive is None or depart is None:
+            continue
+        # 夕发：晚上 18:00 后上车；朝至：次日 05:00–11:00 到
+        if depart >= 18 * 60 and 5 * 60 <= arrive <= 11 * 60:
+            if best is None or arrive < best[0]:
+                best = (arrive, r)
+    if best:
+        out.update(ok=True, arrive_min=best[0],
+                   desc=f"{best[1].get('station_train_code')} "
+                        f"{best[1].get('start_time')}→次日{best[1].get('arrive_time')}")
+    else:
+        out["reason"] = "该线路没有合适的夕发朝至普速车次"
+    return out
+
+
+def _travel_window(origin: str, city: str, days: int, start_date: str,
+                   travel_mode: str) -> dict:
+    """算出首日/末日的时间窗，给排程直接用的两个边界 + 说明文字。
+
+    返回 first_start_min / last_end_min / kind / lines / notes / ok。
+    """
+    mode = str(travel_mode or "").strip()
+    res: dict = {
+        "first_start_min": DAY_START_MIN,
+        "last_end_min": EVENING_CAP_MIN,
+        "kind": mode or "无",
+        "lines": [],
+        "notes": [],
+        "ok": False,
+        "degraded": False,
+    }
+    if not origin or not start_date:
+        return res
+
+    try:
+        back_date = (datetime.strptime(start_date, "%Y-%m-%d")
+                     + timedelta(days=max(0, days - 1))).strftime("%Y-%m-%d")
+    except ValueError:
+        res["notes"].append(f"出发日期「{start_date}」格式不对，未安排交通时间窗")
+        res["degraded"] = True
+        return res
+
+    # ---- 飞机：按用户要求直接空出首日上午、末日下午 ----
+    if mode == "飞机":
+        res["first_start_min"] = AIRPORT_BLOCK_OUT[1]
+        res["last_end_min"] = AIRPORT_BLOCK_BACK[0]
+        res["ok"] = True
+        res["lines"].append(
+            f"时间窗｜去程航班 {start_date} 上午，第一天 {_clock(res['first_start_min'])} "
+            "起排（上午为飞行与机场往返时间）"
+        )
+        res["lines"].append(
+            f"时间窗｜回程航班 {back_date} 下午，最后一天 {_clock(res['last_end_min'])} "
+            "前收（下午为飞行与机场往返时间）"
+        )
+        return res
+
+    go = _rail_legs(origin, city, start_date)
+    back = _rail_back(origin, city, back_date)
+    station_fwd, src_fwd = _station_minutes(city, "高铁")
+    station_back, src_back = _station_minutes(origin, "高铁")
+
+    # 普速优先找夕发朝至：能白捡一个白天
+    if mode in ("普速", "", "自动"):
+        slow = _slow_overnight(origin, city, start_date)
+        if slow.get("ok"):
+            arrive = slow["arrive_min"] + station_fwd + 15
+            res["first_start_min"] = max(DAY_START_MIN, min(arrive, 14 * 60))
+            res["ok"] = True
+            res["kind"] = "普速（夕发朝至）"
+            res["lines"].append(
+                f"时间窗｜去程夕发朝至 {slow['desc']}，次日 "
+                f"{_clock(slow['arrive_min'])} 到站，加站到市区 {station_fwd} 分钟"
+                f"（{src_fwd}），{_clock(res['first_start_min'])} 起排"
+            )
+            res["notes"].append("前一晚在车上过夜，等于多出第一天的白天")
+
+    if go.get("ok") and (mode == "高铁" or not res["ok"]):
+        arrive = go["out_first_arrive"] + station_fwd + 15
+        # 抵达太早（9 点前）就按 09:00 起，不必刻意晚起；太晚则封顶 15:00
+        res["first_start_min"] = max(DAY_START_MIN, min(arrive, 15 * 60))
+        res["ok"] = True
+        res["kind"] = "高铁"
+        res["lines"].append(
+            f"时间窗｜去程 {go['out_desc']}，加站到市区 {station_fwd} 分钟"
+            f"（{src_fwd}），{_clock(res['first_start_min'])} 起排"
+        )
+    elif not res["ok"]:
+        reason = go.get("reason") or "未取得去程车次"
+        res["lines"].append(
+            f"时间窗｜未取得实时去程车次（{reason}），第一天按 09:00 起排"
+        )
+        res["degraded"] = True
+
+    if back.get("ok"):
+        # 末日：必须预留「到站 + 候车」才能收工
+        leave_market = back["out_last_depart"] - 60 - station_back
+        res["last_end_min"] = max(8 * 60, min(leave_market, EVENING_CAP_MIN))
+        res["ok"] = True
+        res["lines"].append(
+            f"时间窗｜回程 {back['back_desc']}，提前 60 分钟候车 + "
+            f"{station_back} 分钟到站（{src_back}），"
+            f"最后一天 {_clock(res['last_end_min'])} 前收"
+        )
+        if leave_market < 13 * 60:
+            res["notes"].append(
+                f"末日 {_clock(res['last_end_min'])} 就得收工，当天排不下多少景点，"
+                f"建议改订更晚的回程车次或延长一天"
+            )
+    else:
+        reason = back.get("reason") or "未取得回程车次"
+        res["lines"].append(
+            f"时间窗｜未取得实时回程车次（{reason}），最后一天按 20:00 收"
+        )
+        res["degraded"] = True
+
+    return res
+
+
+def _day_timeline(day: list[dict], *, start_min: int = DAY_START_MIN,
+                  end_limit_min: int = EVENING_CAP_MIN,
+                  rest_extra_min: int = 0,
+                  meals: bool = True,
+                  dinner_spot_name: str = "",
+                  fixed_start: bool = False) -> tuple[list[dict], float]:
+    """把一天排成「事件时间轴」——**唯一的时刻来源**。
+
+    返回 (events, end_minute)。每项：
+      {"kind": "spot|lunch|dinner|rest|transfer|block",
+       "name": 显示名, "start": 分钟, "end": 分钟, "spot": 景点(可选), "meta": {}}
+
+    为什么必须只有这一份计算：文字输出、晚间门控、时间轴图、itinerary.json
+    四处都要知道"几点到几点"。以前每处各算各的，图上写 18:40、文字说"约 5 小时"，
+    对不上也没人发现。现在全部走这里。
+
+    参数：
+      start_min       当天最早可开始游览的时刻（有交通时间窗时由抵达时刻决定）
+      fixed_start     为 True 时，第一个景点严格从 start_min 开始（不早于它）；
+                      用于"飞机上午占满、12:00 才落地"这种硬窗口
+      end_limit_min   当天最晚收工时刻
+      rest_extra_min  每次景点间转移后追加的休息分钟（重体力日 = REST_EXTRA_MIN）
+      meals           是否插入午饭/晚饭
+      dinner_spot_name 指定某景点"晚饭在此解决"（不另插 dinner 事件）
+    """
+    events: list[dict] = []
+    cursor = float(start_min)
+
+    def _in_window(lo: int, hi: int) -> bool:
+        return lo <= cursor <= hi
+
+    def _add_lunch() -> None:
+        nonlocal cursor
+        if not meals or not _in_window(*LUNCH_WINDOW):
+            return
+        if any(e["kind"] == "lunch" for e in events):
+            return
+        events.append({"kind": "lunch", "name": "午饭", "start": cursor,
+                       "end": cursor + MEAL_MINUTES, "meta": {}})
+        cursor += MEAL_MINUTES
+
+    def _add_dinner(here: str = "") -> None:
+        nonlocal cursor
+        if not meals or not _in_window(*DINNER_WINDOW):
+            return
+        if any(e["kind"] == "dinner" for e in events):
+            return
+        label = f"晚饭（在{here}解决）" if here else "晚饭"
+        events.append({"kind": "dinner", "name": label, "start": cursor,
+                       "end": cursor + MEAL_MINUTES, "meta": {"at": here}})
+        cursor += MEAL_MINUTES
+
     for idx, spot in enumerate(day):
-        transfer = 0
-        if idx > 0:
-            # 用真实的景点间转移时间，而不是固定间隔
-            transfer = taxi_of(estimate_transfer(day[idx - 1], spot), 20, 30)[0]
-        # 晚间景点不接在下午后面——它是晚饭后去的，从 18:00 起算。
-        # 命中条件有两个：时段就是「晚上」，或者被排程显式标成了晚间（_evening）。
-        # 后者是必须的：商业街区的时段是「午后」，但它同样可以安排在晚上，
-        # 区别只在于"这次是不是特意放到晚上"。
-        is_evening = spot.get("_slot") == "晚上" or spot.get("_evening")
-        if evening_start_at is not None and is_evening:
-            cursor = max(cursor + transfer, float(evening_start_at))
-        else:
-            cursor += transfer
+        name = spot.get("名称") or ""
         duration = float(spot.get("_minutes") or 90)
-        items.append({"spot": spot, "start": cursor, "end": cursor + duration,
-                      "transfer": transfer})
+        is_evening = spot.get("_slot") == "晚上" or spot.get("_evening")
+
+        if idx == 0:
+            # 第一个景点：从 start_min 开始。晚间景点仍不早于 18:00。
+            if is_evening:
+                cursor = max(cursor, float(EVENING_START_MIN))
+        else:
+            prev = day[idx - 1]
+            transfer = taxi_of(estimate_transfer(prev, spot), 20, 30)[0]
+            if is_evening:
+                # 晚间景点不接在下午后面——它是晚饭后去的，从 18:00 起算
+                cursor = max(cursor + transfer, float(EVENING_START_MIN))
+            else:
+                _add_lunch()          # 转移之前先吃，别把饭点拖到景点里
+                cursor += transfer
+                events.append({"kind": "transfer", "name": f"{prev.get('名称')}→{name}",
+                               "start": cursor - transfer, "end": cursor, "meta": {}})
+                if rest_extra_min:
+                    events.append({"kind": "rest", "name": f"休息 {rest_extra_min}′",
+                                   "start": cursor, "end": cursor + rest_extra_min,
+                                   "meta": {"since": prev.get("名称")}})
+                    cursor += rest_extra_min
+
+        # 白天景点之前也检查一次饭点（第一站、或长途转移后正好到饭点）
+        if not is_evening:
+            _add_lunch()
+
+        # 单个超长景点（鼓浪屿 480 分钟、方特 480 分钟）会把午饭整个吞掉：
+        # 只在"景点之前"检查是不够的 —— 09:00 进去、17:00 出来，
+        # 进去时没到饭点，出来时已过窗口，中间那一顿就丢了。
+        # 所以在景点**内部**跨过窗口时也要补一顿，把它挤进游览时长里。
+        if meals and not is_evening and not any(e["kind"] == "lunch" for e in events):
+            if cursor < LUNCH_WINDOW[0] and cursor + duration >= LUNCH_WINDOW[1]:
+                lunch_at = float(LUNCH_WINDOW[0])
+                events.append({"kind": "lunch", "name": "午饭", "start": lunch_at,
+                               "end": lunch_at + MEAL_MINUTES,
+                               "meta": {"inside": name}})
+                duration += MEAL_MINUTES
+
+        # 晚饭的处理分两种，这是用户明确要求的区分：
+        #   ① 正巧在商业街/夜市里 → **不另插晚饭**，改成把该景点的游览时长延长，
+        #      并标注"晚饭在此解决"
+        #   ② 不在这些地方 → 正常插一顿晚饭
+        #
+        # 注意晚间景点也要判：18:00 开始的那一站恰好就是晚饭时间，
+        # 若它正是商业街/夜市，更应该标"在此解决"，而不是跳过晚饭。
+        dine_ok = bool(meals and not any(e["kind"] == "dinner" for e in events))
+        if dine_ok:
+            dinnerish = _in_window(*DINNER_WINDOW) or (
+                is_evening and cursor >= DINNER_WINDOW[0]
+            )
+            dine_here = bool(
+                dinnerish
+                and (name == dinner_spot_name or spot.get("_cat") in DINE_IN_CATEGORIES)
+            )
+        else:
+            dine_here = False
+
+        if dine_here:
+            # 把饭的时长并进景点：游览时长 + 一顿饭
+            duration += MEAL_MINUTES
+            events.append({"kind": "dinner", "name": f"晚饭（在{name}解决）",
+                           "start": cursor, "end": cursor + MEAL_MINUTES,
+                           "meta": {"at": name, "embedded": True}})
+        elif meals and not is_evening:
+            _add_dinner()
+
+        events.append({"kind": "spot", "name": name, "start": cursor,
+                       "end": cursor + duration, "spot": spot,
+                       "meta": {"dine_in": dine_here}})
         cursor += duration
-    return items, cursor
+
+        # 景点跨越了饭点也要补上晚饭。
+        # 只在前置检查里判不够：一个 16:15–18:15 的景点，进去时还没到 17:30，
+        # 出来时已经 18:15 了 —— 这时候该在结尾补一顿，否则一天就这么"没有晚饭"地结束了。
+        if meals and not is_evening and not any(e["kind"] == "dinner" for e in events):
+            if DINNER_WINDOW[0] <= cursor <= DINNER_WINDOW[1]:
+                _add_dinner()
+
+        # 景点把整个晚饭窗口吞掉时（骊山 16:35–19:35），一样要补：
+        # 在窗口起点插一顿，并把游览时长顺延，否则这一天会"没有晚饭"地结束。
+        if meals and not any(e["kind"] == "dinner" for e in events):
+            spot_start = cursor - duration
+            if spot_start < DINNER_WINDOW[0] and cursor >= DINNER_WINDOW[1]:
+                at = float(DINNER_WINDOW[0])
+                if is_evening and spot.get("_cat") in DINE_IN_CATEGORIES:
+                    # 就在这个夜间景点里吃，标记"在此解决"
+                    events.append({"kind": "dinner", "name": f"晚饭（在{name}解决）",
+                                   "start": at, "end": at + MEAL_MINUTES,
+                                   "meta": {"at": name, "embedded": True}})
+                else:
+                    events.append({"kind": "dinner", "name": "晚饭",
+                                   "start": at, "end": at + MEAL_MINUTES,
+                                   "meta": {"inside": name}})
+                duration += MEAL_MINUTES
+                # 更新刚写进去的 spot 事件的结束时刻
+                for e in events:
+                    if e["kind"] == "spot" and e["spot"] is spot:
+                        e["end"] = e["start"] + duration
+                cursor += MEAL_MINUTES
+
+    return events, cursor
 
 
 def draw_timeline(city: str, itinerary: list[list[dict]], out: Path) -> str:
@@ -1470,6 +1858,8 @@ def draw_timeline(city: str, itinerary: list[list[dict]], out: Path) -> str:
 
     start_minute = DAY_START_MIN
     colors = ["#2563eb", "#7c3aed", "#0ea5e9", "#22c55e", "#f59e0b", "#ef4444"]
+    # 非景点事件的配色：要能一眼区分"在玩"和"在吃饭/休息"
+    kind_color = {"lunch": "#fde68a", "dinner": "#fbbf24", "rest": "#bbf7d0"}
 
     days_with_items = [d for d in itinerary if d]
     if not days_with_items:
@@ -1480,21 +1870,38 @@ def draw_timeline(city: str, itinerary: list[list[dict]], out: Path) -> str:
 
     for di, day in enumerate(itinerary):
         y = len(itinerary) - 1 - di          # Day1 画在最上方
-        # 时刻完全来自 _day_schedule，跟文字输出同一套口径
-        # （晚间景点按 18:00 起算，图上不会挤在下午）
-        schedule, end_minute = _day_schedule(day, evening_start_at=EVENING_START_MIN)
-        for si, item in enumerate(schedule):
-            spot = item["spot"]
-            duration = spot["_minutes"]
-            cursor = item["start"]
-            ax.barh(y, duration, left=cursor, height=0.52,
-                    color=colors[si % len(colors)], edgecolor="white", linewidth=1.2)
-            if duration >= 75:
-                ax.text(cursor + duration / 2, y, spot["名称"], ha="center", va="center",
-                        color="white", fontsize=9, fontweight="bold")
+        # 时刻完全来自 _day_timeline，跟文字输出同一份数据
+        rest = REST_EXTRA_MIN if any(
+            s.get("_stamina") == "需要体力" for s in day) else 0
+        events, end_minute = _day_timeline(day, rest_extra_min=rest, meals=True)
+        si = 0
+        for e in events:
+            if e["kind"] == "transfer":
+                continue          # 转移不画条，它体现在空隙里
+            span = e["end"] - e["start"]
+            if span <= 0:
+                continue
+            if e["kind"] == "spot":
+                color = colors[si % len(colors)]
+                si += 1
+                ax.barh(y, span, left=e["start"], height=0.52, color=color,
+                        edgecolor="white", linewidth=1.2)
+                if span >= 75:
+                    ax.text(e["start"] + span / 2, y, e["name"], ha="center",
+                            va="center", color="white", fontsize=9, fontweight="bold")
+                else:
+                    ax.text(e["start"] + span / 2, y + 0.30, e["name"], ha="center",
+                            va="bottom", color="#334155", fontsize=8)
             else:
-                ax.text(cursor + duration / 2, y + 0.30, spot["名称"], ha="center", va="bottom",
-                        color="#334155", fontsize=8)
+                # 午饭/晚饭/休息：用浅色细条画在下方，不与景点抢视觉
+                ax.barh(y - 0.34, span, left=e["start"], height=0.20,
+                        color=kind_color.get(e["kind"], "#e2e8f0"),
+                        edgecolor="#94a3b8", linewidth=0.6)
+                label = {"lunch": "午饭", "dinner": "晚饭", "rest": "休息"}.get(
+                    e["kind"], "")
+                if span >= 45 and label:
+                    ax.text(e["start"] + span / 2, y - 0.34, label, ha="center",
+                            va="center", color="#475569", fontsize=7)
         max_end = max(max_end, end_minute)
         if day:
             ax.text(end_minute + 4, y, f"结束 {_clock(end_minute)}", va="center",
@@ -2301,6 +2708,25 @@ class PlanItinerary(Tool):
                 "type": "integer",
                 "description": "每天最多安排几个景点。用户要求「每天少排一个」「别太满」时传 2 或 1；不填按节奏默认值",
             },
+            "origin": {
+                "type": "string",
+                "description": (
+                    "出发城市。填了才会排「交通时间窗」：首日按抵达时刻起排、"
+                    "末日按发车时刻前收。用户没说从哪出发就留空"
+                ),
+            },
+            "start_date": {
+                "type": "string",
+                "description": "出发日期 YYYY-MM-DD，配合 origin 使用；留空则默认明天",
+            },
+            "travel_mode": {
+                "type": "string",
+                "description": (
+                    "去程交通方式：飞机 / 高铁 / 普速。留空表示自动"
+                    "（先找夕发朝至普速，再按高铁当日达）。"
+                    "用户说「坐飞机去」就填飞机，说「坐高铁」就填高铁"
+                ),
+            },
         },
         "required": ["city", "days"],
     }
@@ -2312,19 +2738,30 @@ class PlanItinerary(Tool):
     }
 
     def run(self, city: str, days: int, pace: str = "舒适", tags: str = "",
-            must_visit: str = "", exclude: str = "", max_spots: int = 0) -> str:
+            must_visit: str = "", exclude: str = "", max_spots: int = 0,
+            origin: str = "", start_date: str = "",
+            travel_mode: str = "") -> str:
         days = max(1, int(_num(days, 3)))
         rule = dict(self.PACE.get(str(pace).strip(), self.PACE["舒适"]))
-        # 用户是否**显式**限制过每天景点数。这决定了晚间能不能多排一个：
+        # 用户是否**显式**限制过每天景点数。这决定了下午补位和晚间能不能多排：
         #   用户说了「别排那么多」→ 严格控制，绝不超过
-        #   只是节奏默认值     → 允许晚间多排一个（否则白天排满后规则 3 永远不生效）
+        #   只是节奏默认值     → 允许补到 FILL_EXTRA_SPOTS 个（否则下午空着没人管）
         user_max_spots = bool(max_spots) and int(max_spots) > 0
         if user_max_spots:
             rule["max_spots"] = max(1, int(max_spots))
         # 晚间延长允许的景点数上限
         evening_room = rule["max_spots"] if user_max_spots else rule["max_spots"] + 1
+        # 下午补位的景点数上限（比晚间再宽一点：补位不限品类）
+        fill_room = rule["max_spots"] if user_max_spots else rule["max_spots"] + FILL_EXTRA_SPOTS
         wanted = _split_tags(tags)
         banned = {x.strip() for x in _split_tags(exclude) if x.strip()}
+
+        # 交通时间窗：只在用户给了出发地时才算
+        win = _travel_window(origin.strip(), city.strip(), days,
+                             (str(start_date).strip() or default_train_date()),
+                             travel_mode.strip())
+        first_start = win["first_start_min"] if origin.strip() else DAY_START_MIN
+        last_end = win["last_end_min"] if origin.strip() else EVENING_CAP_MIN
 
         rows = [r for r in _read_csv("spots.csv") if r["城市"].strip() == city.strip()]
         if not rows:
@@ -2380,20 +2817,46 @@ class PlanItinerary(Tool):
         else:
             day_area = [area_order[i % len(area_order)] for i in range(days)]
 
+        def _day_bounds(i: int) -> tuple[int, int]:
+            """第 i 天的可用边界（含交通时间窗）。"""
+            start = first_start if i == 0 else DAY_START_MIN
+            end = last_end if i == days - 1 else EVENING_CAP_MIN
+            return start, end
+
+        def _day_end(i: int) -> float:
+            """第 i 天按时间轴算出的实际结束时刻。"""
+            start, _ = _day_bounds(i)
+            return _day_timeline(itinerary[i], start_min=start, meals=True)[1]
+
         def take(area: str, i: int) -> bool:
-            """从 area 里取一个还没用过、且放得下的景点放进第 i 天。"""
+            """从 area 里取一个还没用过、且放得下的景点放进第 i 天。
+
+            容量判断改成**按时间轴实际结束时刻**，不再累加景点时长。
+            以前的 `sum(_minutes) <= 360` 不含转移和吃饭，
+            所以"6 小时档"实际只占 3–4 小时，下午就空出来了。
+            """
             day = itinerary[i]
             if len(day) >= rule["max_spots"]:
                 return False
+            start, end_limit = _day_bounds(i)
             for spot in by_area.get(area, []):
                 if spot["名称"] in used:
                     continue
-                if sum(s["_minutes"] for s in day) + spot["_minutes"] > rule["max_minutes"]:
+                probe = sorted(day + [spot], key=_slot_sort_key)
+                _, end_minute = _day_timeline(
+                    probe, start_min=start, rest_extra_min=_rest_extra(probe), meals=True)
+                if end_minute > end_limit:
                     continue
                 day.append(spot)
                 used.add(spot["名称"])
                 return True
             return False
+
+        def _rest_extra(spots: list[dict]) -> int:
+            """重体力日要给景点间留休息。"""
+            return REST_EXTRA_MIN if any(
+                s.get("_stamina") == "需要体力" for s in spots) else 0
+
 
         # 第一轮：每天装满自己的主区域（这样不同天去不同片区，减少来回奔波）
         for i in range(days):
@@ -2450,13 +2913,20 @@ class PlanItinerary(Tool):
             swapped = False
             for victim in sorted(heavy, key=lambda s: (s.get("_minutes") or 0, s.get("名称") or "")):
                 area = (victim.get("区域") or "").strip()
-                budget = sum(s["_minutes"] for s in day) - victim["_minutes"]
+                _, end_limit = _day_bounds(i)
+                start, _ = _day_bounds(i)
                 candidates = [
                     s for s in by_area.get(area, [])
                     if s["名称"] not in used
                     and _is_light_spot(s)
-                    and budget + s["_minutes"] <= rule["max_minutes"]
                     and s.get("_cat") not in EVENING_CATEGORIES
+                ]
+                # 容量按时间轴判断，跟 take() 同一口径
+                candidates = [
+                    s for s in candidates
+                    if _day_timeline(
+                        sorted([x for x in day if x is not victim] + [s], key=_slot_sort_key),
+                        start_min=start, meals=True)[1] <= end_limit
                 ]
                 if not candidates:
                     continue
@@ -2517,15 +2987,19 @@ class PlanItinerary(Tool):
                 -s["_minutes"], s.get("名称") or "",
             ))
             added = False
+            d_start, d_end_limit = _day_bounds(i)
             for cand in evening_pool:
                 # 先给候选打上"这次排晚间"的标记，再算时刻。
                 # 不标记的话，商业街区（时段=午后）会被当成下午景点，
                 # 永远过不了"18:00 之后"这道门控——晚间延长就形同虚设。
                 cand["_evening"] = True
                 trial = sorted(day + [cand], key=_slot_sort_key)
-                schedule, end_minute = _day_schedule(trial, evening_start_at=EVENING_START_MIN)
-                item = next((x for x in schedule if x["spot"] is cand), None)
-                if item is None or item["start"] < EVENING_START_MIN or end_minute > EVENING_CAP_MIN:
+                events, end_minute = _day_timeline(
+                    trial, start_min=d_start, rest_extra_min=_rest_extra(trial), meals=True)
+                item = next((e for e in events
+                             if e["kind"] == "spot" and e["spot"] is cand), None)
+                if (item is None or item["start"] < EVENING_START_MIN
+                        or end_minute > min(EVENING_CAP_MIN, d_end_limit)):
                     cand.pop("_evening", None)
                     continue
                 day[:] = trial
@@ -2538,15 +3012,76 @@ class PlanItinerary(Tool):
                 added = True
                 break
             if not added:
-                _, end_minute = _day_schedule(day, evening_start_at=EVENING_START_MIN)
-                if end_minute > EVENING_CAP_MIN:
+                _, end_minute = _day_timeline(
+                    day, start_min=d_start, rest_extra_min=_rest_extra(day), meals=True)
+                if end_minute > min(EVENING_CAP_MIN, d_end_limit):
                     day_notes[i].append(
-                        f"当天已排到 {_clock(end_minute)}，超过 20:00，不再增加景点"
+                        f"当天已排到 {_clock(end_minute)}，不再增加景点"
                     )
                 elif any(s.get("_cat") in EVENING_CATEGORIES for s in day):
                     day_notes[i].append("当天已有夜间时段景点，不再追加")
                 else:
-                    day_notes[i].append("晚间没有能赶上 20:00 前结束的景点，当天按白天结束")
+                    day_notes[i].append("晚间没有能赶上的景点，当天按白天结束")
+
+        # ---------------- pass 4：补满下午 ----------------
+        #
+        # 这一趟是最后加上的，因为它要等排序/体力平衡/晚间延长都定下来，
+        # 才知道每天到底还剩多少空档。
+        #
+        # 实测（16 城 × 3 天）39% 的日子 15:00 前就结束了、窗口只用了 65%，
+        # 根因是每天景点数被硬卡在 3 个。这里把它补起来：
+        # 只要结束得早于 FILL_UNTIL_MIN，就从剩余池子里继续加，直到排满。
+        for i in range(days):
+            if not itinerary[i]:
+                continue
+            d_start, d_end_limit = _day_bounds(i)
+            filled = 0
+            while len(itinerary[i]) < fill_room:
+                _, end_minute = _day_timeline(
+                    itinerary[i], start_min=d_start,
+                    rest_extra_min=_rest_extra(itinerary[i]), meals=True)
+                if end_minute >= FILL_UNTIL_MIN:
+                    break
+                areas_today = {(s.get("区域") or "").strip() for s in itinerary[i]}
+                cands = [
+                    s for s in pool
+                    if s["名称"] not in used
+                    # 补位不限于晚间品类，但如果会排到 18:00 后就只能是夜间类
+                    and (s.get("_cat") in EVENING_CATEGORIES or s.get("_slot") != "晚上")
+                ]
+                if not cands:
+                    break
+                cands.sort(key=lambda s: (
+                    0 if (s.get("区域") or "").strip() in areas_today else 1,
+                    _slot_sort_key(s),
+                ))
+                placed = False
+                for cand in cands:
+                    trial = sorted(itinerary[i] + [cand], key=_slot_sort_key)
+                    events, end2 = _day_timeline(
+                        trial, start_min=d_start,
+                        rest_extra_min=_rest_extra(trial), meals=True)
+                    item = next((e for e in events
+                                 if e["kind"] == "spot" and e["spot"] is cand), None)
+                    if item is None:
+                        continue
+                    # 18:00 后开始的景点必须是商业街/夜市/夜景（规则 3 的硬门控）
+                    if item["start"] >= EVENING_START_MIN and cand.get("_cat") not in EVENING_CATEGORIES:
+                        continue
+                    if end2 > min(EVENING_CAP_MIN, d_end_limit):
+                        continue
+                    itinerary[i][:] = trial
+                    used.add(cand["名称"])
+                    placed = True
+                    filled += 1
+                    break
+                if not placed:
+                    break
+            if filled:
+                day_notes[i].append(
+                    f"下午原本结束较早，已补排 {filled} 个景点把当天填满"
+                    f"（补到 {_clock(_day_timeline(itinerary[i], start_min=d_start)[1])}）"
+                )
 
         # 三趟都跑完再统一排一次，保证最终顺序仍然是"上午→白天→午后→晚上"
         for i in range(days):
@@ -2619,6 +3154,15 @@ class PlanItinerary(Tool):
 
             move_text = f"，含路上约 {move_minutes} 分钟" if transfers else ""
             lines.append(f"### Day{i}｜{'、'.join(sorted(areas)) if areas else '你指定的地点'}")
+            # 交通时间窗：只在用户给了出发地时出现，且不放进 ### 标题里
+            # （parse_first_area 靠 `### Day1｜` 那条正则取区域，标题不能加料）
+            d_start, d_end_limit = _day_bounds(i - 1)
+            if win["lines"] and (i == 1 or i == days):
+                for w in win["lines"]:
+                    if i == 1 and "去程" in w:
+                        lines.append(w)
+                    elif i == days and "回程" in w:
+                        lines.append(w)
             # 门票口径：明确价才计入；不明/多价单独说明，不混入金额
             day_ambig = sum(1 for s in day if s.get("_price_info", {}).get("kind") == "ambiguous")
             ticket_text = (
@@ -2632,7 +3176,7 @@ class PlanItinerary(Tool):
                 notes_day.append(f"{day_ambig} 个多来源报价不一")
             if notes_day:
                 ticket_text += f"（另有 {'、'.join(notes_day)}）"
-            # 当日体力负荷 + 预计结束时刻（跟时间轴图同一套 _day_schedule 口径）
+            # 当日体力负荷 + 预计结束时刻（跟时间轴图同一份 _day_timeline 数据）
             heavy_n = sum(1 for s in day if s.get("_stamina") == "需要体力")
             if heavy_n:
                 stamina_text = "偏重"
@@ -2640,7 +3184,13 @@ class PlanItinerary(Tool):
                 stamina_text = "中等"
             else:
                 stamina_text = "轻度"
-            _, end_minute = _day_schedule(day, evening_start_at=EVENING_START_MIN)
+            events, end_minute = _day_timeline(
+                day, start_min=d_start, rest_extra_min=_rest_extra(day), meals=True)
+            # 景点实际占用的时长（晚饭并入时会长于 spots.csv 里的建议时长）
+            real_span = {
+                id(e["spot"]): (e["start"], e["end"])
+                for e in events if e["kind"] == "spot"
+            }
             over_cap = "（已超 20:00）" if end_minute > EVENING_CAP_MIN else ""
             lines.append(
                 f"{' · '.join(s['名称'] for s in day)}｜游览约 {minutes // 60} 小时{move_text}，"
@@ -2659,6 +3209,12 @@ class PlanItinerary(Tool):
                 # 商业街区天生是「午后」，但被晚间延长挑中后实际排在 18:00，
                 # 这时还写「午后」就跟下面那行"18:00-20:00"自相矛盾了。
                 shown_slot = "晚上" if s.get("_evening") else (s.get("_slot") or "白天")
+                # 时长要写**实际占用**：晚饭并入商业街时，45 分钟会变成 120 分钟。
+                # 照抄 spots.csv 的建议时长会跟下面「18:00-19:15 晚饭在此解决」自相矛盾。
+                span = real_span.get(id(s))
+                shown_minutes = (
+                    int(round(span[1] - span[0])) if span else s["_minutes"]
+                )
                 if spot_idx < len(transfers):
                     t = transfers[spot_idx]
                     tm, tc = taxi_of(t, 20, 30)
@@ -2677,10 +3233,31 @@ class PlanItinerary(Tool):
                     next_text = "—"
                 lines.append(
                     f"| {'★ ' if s.get('_must') else ''}{s['名称']} "
-                    f"| {shown_slot} | {s['_minutes']} 分钟 "
+                    f"| {shown_slot} | {shown_minutes} 分钟 "
                     f"| {price_text} | {note} | {next_text} |"
                 )
             lines.append("")
+            # 吃饭与休息单独成行，不塞进表格（表格列变了会破坏下游解析）
+            for e in events:
+                if e["kind"] == "lunch":
+                    lines.append(f"· {_clock(e['start'])}-{_clock(e['end'])} 午饭")
+                elif e["kind"] == "dinner":
+                    if e["meta"].get("embedded"):
+                        lines.append(
+                            f"· {_clock(e['start'])}-{_clock(e['end'])} "
+                            f"晚饭在「{e['meta'].get('at', '')}」游览时解决"
+                            f"（已含在景点时长里）"
+                        )
+                    else:
+                        lines.append(f"· {_clock(e['start'])}-{_clock(e['end'])} 晚饭")
+                elif e["kind"] == "rest":
+                    lines.append(
+                        f"· {_clock(e['start'])}-{_clock(e['end'])} 休息 30 分钟"
+                        f"（当天体力消耗大）"
+                    )
+            if any(e["kind"] in ("lunch", "dinner", "rest") for e in events):
+                lines.append("")
+            lines.append(f"提示：{BREAKFAST_NOTE}，不计入时间轴。")
             # 排程理由：说清「为什么这么排」——同区聚类、时段排序、体力衔接/晚间延长
             reason_bits = []
             if len(areas) == 1:
@@ -2794,34 +3371,69 @@ class PlanItinerary(Tool):
                 return "中等"
             return "轻度"
 
+        def _day_json(i: int, day: list[dict]) -> dict:
+            d_start, d_end_limit = _day_bounds(i)
+            rest = _rest_extra(day)
+            events, end_minute = _day_timeline(
+                day, start_min=d_start, rest_extra_min=rest, meals=True)
+            return {
+                "index": i + 1,
+                "areas": sorted({s.get("区域", "") for s in day if s.get("区域")}),
+                "minutes": round(sum(need(s.get("建议时长"), 90) for s in day)),
+                "ticket": round(sum(need(s.get("门票")) for s in day)),
+                "stamina": _stamina_of_day(day),
+                "end_minute": round(end_minute) if day else 0,
+                # 当天可用时间窗（有交通限制时才不同于默认值）
+                "window": {
+                    "start_min": d_start,
+                    "end_min": d_end_limit,
+                    "start": _clock(d_start),
+                    "end": _clock(d_end_limit),
+                },
+                # 饭点与休息：整合页/文档可以直接读，不用再自己推时间
+                "meals": [
+                    {"kind": e["kind"], "name": e["name"],
+                     "start": round(e["start"]), "end": round(e["end"]),
+                     "start_text": _clock(e["start"]), "end_text": _clock(e["end"]),
+                     "at": e["meta"].get("at", ""),
+                     "embedded": bool(e["meta"].get("embedded"))}
+                    for e in events if e["kind"] in ("lunch", "dinner")
+                ],
+                "rests": [
+                    {"start": round(e["start"]), "end": round(e["end"]),
+                     "start_text": _clock(e["start"]), "end_text": _clock(e["end"]),
+                     "after": e["meta"].get("since", "")}
+                    for e in events if e["kind"] == "rest"
+                ],
+                "spots": [
+                    {
+                        "name": s.get("名称", ""),
+                        "minutes": round(need(s.get("建议时长"), 90)),
+                        "price": round(need(s.get("门票"))),
+                        "area": s.get("区域", ""),
+                        "cat": s.get("_cat", ""),
+                        "stamina": s.get("_stamina", ""),
+                        "slot": "晚上" if s.get("_evening") else s.get("_slot", ""),
+                    }
+                    for s in day
+                ],
+                # 当天第一个/最后一个景点的实际时刻，供校验断言"是否跨饭点"
+                "first_spot_start": round(next(
+                    (e["start"] for e in events if e["kind"] == "spot"), 0)),
+                "last_spot_end": round(next(
+                    (e["end"] for e in reversed(events) if e["kind"] == "spot"), 0)),
+            }
         _dump_json("itinerary.json", {
             "city": city,
             "days": len(itinerary),
-            "day_list": [
-                {
-                    "index": i + 1,
-                    "areas": sorted({s.get("区域", "") for s in day if s.get("区域")}),
-                    "minutes": round(sum(need(s.get("建议时长"), 90) for s in day)),
-                    "ticket": round(sum(need(s.get("门票")) for s in day)),
-                    # 新增：当日体力负荷与预计结束时刻（revise_plan 重画时间轴要用）
-                    "stamina": _stamina_of_day(day),
-                    "end_minute": round(_day_schedule(day)[1]) if day else 0,
-                    "spots": [
-                        {
-                            "name": s.get("名称", ""),
-                            "minutes": round(need(s.get("建议时长"), 90)),
-                            "price": round(need(s.get("门票"))),
-                            "area": s.get("区域", ""),
-                            # 新增：三列标签，缺了会让重排/重画丢信息
-                            "cat": s.get("_cat", ""),
-                            "stamina": s.get("_stamina", ""),
-                            "slot": "晚上" if s.get("_evening") else s.get("_slot", ""),
-                        }
-                        for s in day
-                    ],
-                }
-                for i, day in enumerate(itinerary)
-            ],
+            "travel": {
+                "origin": origin.strip(),
+                "start_date": (str(start_date).strip() or default_train_date())
+                if origin.strip() else "",
+                "mode": win.get("kind", ""),
+                "lines": win.get("lines", []),
+            } if origin.strip() else None,
+            "day_list": [_day_json(i, day) for i, day in enumerate(itinerary)],
         })
         return "\n".join(lines)
 

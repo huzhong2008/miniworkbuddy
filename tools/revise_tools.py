@@ -94,6 +94,25 @@ class RevisePlan(Tool):
             )
             total_minutes += day["minutes"]
             total_ticket += day["ticket"]
+            # 删景点后结束时刻也会变，用同一套 _day_timeline 重算
+            try:
+                from .travel_tools import _day_timeline
+                probe = [
+                    {"名称": s.get("name", ""), "_minutes": int(s.get("minutes", 60)),
+                     "_slot": s.get("slot", "") or "白天",
+                     "_cat": s.get("cat", ""), "_stamina": s.get("stamina", "")}
+                    for s in spots
+                ]
+                events, end_minute = _day_timeline(probe, meals=True)
+                day["end_minute"] = round(end_minute)
+                day["meals"] = [
+                    {"kind": e["kind"], "name": e["name"], "at": e["meta"].get("at", ""),
+                     "start_text": f"{int(e['start']) // 60:02d}:{int(e['start']) % 60:02d}",
+                     "end_text": f"{int(e['end']) // 60:02d}:{int(e['end']) % 60:02d}"}
+                    for e in events if e["kind"] in ("lunch", "dinner")
+                ]
+            except Exception:
+                pass
 
         data["days"] = len(days)
         (OUTPUT_DIR / "itinerary.json").write_text(
