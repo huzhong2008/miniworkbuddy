@@ -197,6 +197,7 @@ scripts/geocode_spots.py    景点名 → 坐标（一次性，需联网）
 scripts/build_od_matrix.py  预计算市内公交 OD 矩阵（一次性，需联网）
 scripts/record_demo.py  重新录制离线演示的预跑结果
 docs/                   设计文档、改进记录、答辩素材
+  全量改动记录.md        从第 1 次到第 126 次提交，改了什么、为什么改
 output/                 成品输出（已 gitignore）
 ```
 
