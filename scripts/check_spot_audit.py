@@ -19,7 +19,10 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / 'data'
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+# 三维标签的校验规则在 tools/spot_traits.py，需要仓库根目录在路径上
+sys.path.insert(0, str(ROOT))
 from _price_rules import normalize_duration, normalize_price  # noqa: E402
+from tools.spot_traits import validate as validate_traits  # noqa: E402
 
 VALID_STATES = ('开放', '需预约', '临时闭园', '季节性关闭', '永久关闭', '非参观场所')
 
@@ -90,6 +93,24 @@ def main() -> int:
     if bad_state:
         errors.append(f'开放状态非法 {len(bad_state)} 条：{bad_state[:5]}')
 
+    # 4-b. 三维标签（类别/体力/时段）必须齐全且合法
+    #
+    # 这三列是排程算法的输入：缺了会让「什么排上午、什么只能排晚上、
+    # 前一天爬山今天该轻一点」全部失效。tag_spots.py 会全量填，
+    # 所以空值只可能是人工加行时漏填 —— 那就是真错误，不算进度问题。
+    from tools.spot_traits import CATEGORIES, STAMINA_LEVELS  # 已在顶部导入模块
+    bad_tag: list[str] = []
+    for r in spots:
+        cat = (r.get('类别') or '').strip()
+        sta = (r.get('体力') or '').strip()
+        slot = (r.get('时段') or '').strip()
+        for p in validate_traits(cat, sta, slot):
+            bad_tag.append(f"{r['城市']}|{r['名称']}：{p}")
+    if bad_tag:
+        errors.append(
+            f'三维标签有问题 {len(bad_tag)} 处：{bad_tag[:5]}（补跑 python scripts/tag_spots.py）'
+        )
+
     # 5. 覆盖率（进度指标，不是错误）
     checked = {f"{r['城市'].strip()}|{r['名称'].strip()}" for r in status}
     missing = [k for k in keys if k not in checked]
@@ -106,6 +127,12 @@ def main() -> int:
         st = Counter(r.get('开放状态', '') for r in status)
         if st:
             print('开放状态：' + '｜'.join(f'{k} {v}' for k, v in st.most_common()))
+        cat = Counter((r.get('类别') or '').strip() for r in spots)
+        sta = Counter((r.get('体力') or '').strip() for r in spots)
+        if cat:
+            print('类别：' + '｜'.join(f'{k} {v}' for k, v in cat.most_common()))
+        if sta:
+            print('体力：' + '｜'.join(f'{k} {v}' for k, v in sta.most_common()))
         for w in warns:
             print(f'[WARN] {w}')
 

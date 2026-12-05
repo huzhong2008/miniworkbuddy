@@ -35,6 +35,10 @@ SPOTS = ROOT / 'data' / 'spots.csv'
 CITIES = ROOT / 'data' / 'cities.csv'
 CACHE = ROOT / 'output' / 'cache' / 'wikivoyage'
 
+# 要用 tools.spot_traits 打三维标签，必须先把仓库根目录放进 sys.path
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 # 目标城市（全国主要地级市 + 热门旅游城市）
 TARGET_CITIES = [
     '北京', '上海', '天津', '重庆',
@@ -305,8 +309,16 @@ def parse_see_blocks(wt: str) -> list[dict]:
     return out
 
 
-def build_rows(city: str, spots: list[dict]) -> list[list[str]]:
-    """把解析结果转成 spots.csv 的 10 列。"""
+def build_rows(city: str, spots: list[dict]) -> list[dict]:
+    """把解析结果转成"按表头命名"的行（dict 而不是定长 list）。
+
+    为什么必须用 dict：spots.csv 的列还会继续长（已经加过 等级_景区/景观类型，
+    现在又有 类别/体力/时段）。按位置拼 10 个元素的 list 再追加到 15 列的表里，
+    会让整行错位——城市名跑到门票列那种，而且**不报错**，极难发现。
+    改成按列名填，加列就不会再出这种事。
+    """
+    from tools.spot_traits import classify
+
     rows = []
     for s in spots:
         name = s['name']
@@ -317,30 +329,38 @@ def build_rows(city: str, spots: list[dict]) -> list[list[str]]:
         if s['hours']:
             h = s['hours'][:30]
             note = f'{note}；开放 {h}' if note else f'开放 {h}'
-        rows.append([
-            city, name, area, price, '', conf,
-            guess_tags(name), '全年', '否', note,
-        ])
+        row = {
+            '城市': city, '名称': name, '区域': area, '门票': price,
+            '建议时长': '', '置信度': conf, '标签': guess_tags(name),
+            '适合季节': '全年', '需预约': '否', '备注': note,
+            '等级_景区': '', '景观类型': '',
+        }
+        # 三维标签当场算出来填上，免得新导入的景点在排程里失去依据
+        row.update(classify(row))
+        rows.append(row)
     return rows
 
 
-def load_existing() -> tuple[list[list[str]], set]:
-    """读现有 spots.csv，返回 (原始行, 已有「城市|名称」集合)。"""
+def load_existing() -> tuple[list[dict], list[str], set]:
+    """读现有 spots.csv，返回 (行 dict 列表, 表头, 已有「城市|名称」集合)。
+
+    一并返回表头，是为了后面按表头追加——不再假定列数固定。
+    """
     import csv
-    raw_lines = []
-    keys = set()
+    rows: list[dict] = []
+    keys: set[str] = set()
     if not SPOTS.exists():
-        return raw_lines, keys
+        return rows, [], keys
     with SPOTS.open('r', encoding='utf-8-sig', newline='') as f:
-        reader = csv.reader(f)
-        header = next(reader, None)
+        reader = csv.DictReader(f)
+        header = list(reader.fieldnames or [])
         for row in reader:
-            if not row:
-                continue
-            raw_lines.append(row)
-            if len(row) >= 2:
-                keys.add(f'{row[0].strip()}|{row[1].strip()}')
-    return raw_lines, keys
+            rows.append(dict(row))
+            city = (row.get('城市') or '').strip()
+            name = (row.get('名称') or '').strip()
+            if city or name:
+                keys.add(f'{city}|{name}')
+    return rows, header, keys
 
 
 def main():
@@ -351,10 +371,10 @@ def main():
 
     targets = [c.strip() for c in args.cities.split(',')] if args.cities else TARGET_CITIES
 
-    existing_rows, existing_keys = load_existing()
+    existing_rows, header, existing_keys = load_existing()
     print(f'现有数据: {len(existing_rows)} 行')
 
-    new_rows = []
+    new_rows: list[dict] = []
     stats = []
     for i, city in enumerate(targets, 1):
         wt = fetch_wikitext(city)
@@ -370,14 +390,14 @@ def main():
 
         added = 0
         for r in rows:
-            key = f'{r[0]}|{r[1]}'
+            key = f"{r['城市']}|{r['名称']}"
             if key in existing_keys:
                 continue
             existing_keys.add(key)
             new_rows.append(r)
             added += 1
 
-        priced = sum(1 for r in rows if r[3] != '')
+        priced = sum(1 for r in rows if r['门票'] != '')
         stats.append((city, len(rows), added))
         print(f'[{i}/{len(targets)}] {city:<6} 解析 {len(rows):>3} 条 (有价 {priced:>3}) 新增 {added:>3}')
 
@@ -399,12 +419,17 @@ def main():
         print('没有新数据，不写文件')
         return
 
-    # 追加写入，保持 BOM（spots.csv 原有 BOM）
+    # 追加写入：按现有表头补全每一行，保持 BOM 与 LF。
+    # 用 DictWriter 而不是 writer，这样即便将来又加了列，也不会整行错位。
     import csv
+    if not header:
+        from tools.spot_traits import CATEGORIES  # noqa: F401  (保证依赖已装)
+        header = list(new_rows[0].keys())
     with SPOTS.open('a', encoding='utf-8-sig', newline='') as f:
-        w = csv.writer(f, lineterminator='\n')
+        w = csv.DictWriter(f, fieldnames=header, lineterminator='\n',
+                           extrasaction='ignore')
         for r in new_rows:
-            w.writerow(r)
+            w.writerow({k: r.get(k, '') for k in header})
     print(f'已写入 {SPOTS}')
 
     # 保存统计，供城市坐标补全使用

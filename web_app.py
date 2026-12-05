@@ -613,6 +613,10 @@ def load_city_spots(city: str) -> dict | None:
             "minutes": minutes,
             "level": level,
             "tags": _split_tags(row.get("标签") or ""),
+            # 三维标签：只在弹窗里展示，帮用户判断"这个要不要留到最后一天"
+            "cat": (row.get("类别") or "").strip(),
+            "stamina": (row.get("体力") or "").strip(),
+            "slot": (row.get("时段") or "").strip(),
             "reserve": (row.get("需预约") or "").strip() == "是",
             "note": (row.get("备注") or "").strip(),
         })
@@ -887,6 +891,8 @@ function renderAboutSpots(d) {
     const meta = [];
     if (s.area) { meta.push(s.area); }
     if (s.reserve) { meta.push('需预约'); }
+    if (s.stamina) { meta.push(s.stamina); }
+    if (s.slot) { meta.push(s.slot); }
     if (s.tags && s.tags.length) { meta.push(s.tags.join(' / ')); }
     if (meta.length) {
       const m = document.createElement('div');

@@ -87,8 +87,32 @@ class RevisePlan(Tool):
             spots = day.get("spots") or []
             day["minutes"] = sum(int(s.get("minutes", 0)) for s in spots)
             day["ticket"] = sum(float(s.get("price", 0)) for s in spots)
+            # 删景点后结束时刻和体力负荷都会变，一起重算
+            day["stamina"] = (
+                "偏重" if any(s.get("stamina") == "需要体力" for s in spots)
+                else ("中等" if any(s.get("stamina") == "强度适中" for s in spots) else "轻度")
+            )
             total_minutes += day["minutes"]
             total_ticket += day["ticket"]
+            # 删景点后结束时刻也会变，用同一套 _day_timeline 重算
+            try:
+                from .travel_tools import _day_timeline
+                probe = [
+                    {"名称": s.get("name", ""), "_minutes": int(s.get("minutes", 60)),
+                     "_slot": s.get("slot", "") or "白天",
+                     "_cat": s.get("cat", ""), "_stamina": s.get("stamina", "")}
+                    for s in spots
+                ]
+                events, end_minute = _day_timeline(probe, meals=True)
+                day["end_minute"] = round(end_minute)
+                day["meals"] = [
+                    {"kind": e["kind"], "name": e["name"], "at": e["meta"].get("at", ""),
+                     "start_text": f"{int(e['start']) // 60:02d}:{int(e['start']) % 60:02d}",
+                     "end_text": f"{int(e['end']) // 60:02d}:{int(e['end']) % 60:02d}"}
+                    for e in events if e["kind"] in ("lunch", "dinner")
+                ]
+            except Exception:
+                pass
 
         data["days"] = len(days)
         (OUTPUT_DIR / "itinerary.json").write_text(
@@ -106,6 +130,10 @@ class RevisePlan(Tool):
                         "_minutes": int(s.get("minutes", 60)),
                         "_price": float(s.get("price", 0)),
                         "区域": s.get("area", ""),
+                        # 三列标签要带过去，否则重画的时间轴会丢掉"晚间景点 18:00 起算"
+                        "_cat": s.get("cat", ""),
+                        "_stamina": s.get("stamina", "") or "强度适中",
+                        "_slot": s.get("slot", "") or "白天",
                     }
                     for s in (day.get("spots") or [])
                 ]
@@ -129,15 +157,16 @@ class RevisePlan(Tool):
         if trimmed:
             lines.append("超出每日上限而移出：" + "、".join(trimmed))
         lines.append("")
-        lines.append("| Day | 区域 | 景点 | 时长 | 门票 |")
-        lines.append("| --- | --- | --- | --- | --- |")
+        lines.append("| Day | 区域 | 景点 | 时长 | 体力 | 门票 |")
+        lines.append("| --- | --- | --- | --- | --- | --- |")
         for day in days:
             spots = day.get("spots") or []
             names = "、".join(s.get("name", "") for s in spots) or "（空）"
             areas = "、".join(day.get("areas") or []) or "—"
             lines.append(
                 f"| D{day.get('index')} | {areas} | {names} "
-                f"| {day.get('minutes', 0)} 分钟 | {day.get('ticket', 0):.0f} 元 |"
+                f"| {day.get('minutes', 0)} 分钟 | {day.get('stamina', '—')} "
+                f"| {day.get('ticket', 0):.0f} 元 |"
             )
         lines.append("")
         lines.append(f"门票合计 {total_ticket:.0f} 元/人；总游览时长 {total_minutes} 分钟；市内交通约 {intra} 元（整车）。")
