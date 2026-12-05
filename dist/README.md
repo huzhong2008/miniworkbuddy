@@ -1,6 +1,8 @@
 # dist / 免安装体验包
 
-下载 `TripCraft-体验版.zip` 解压即用，适合不想碰 Git 的人。
+`TripCraft-体验版.zip` 是当前代码的打包快照，解压即可跑，适合不想碰 Git 的人。
+
+**这个包会随代码更新重新生成。** 拿到旧包的话，直接重新下载覆盖即可（建议先删旧目录）。
 
 ## 三步跑起来
 
@@ -12,7 +14,7 @@
 python -m pip install -r requirements.txt
 ```
 
-然后双击 `start.bat`。
+然后双击 `start.bat`（或 `更新并启动.bat`，后者会先拉取最新代码）。
 
 ## 不需要 API Key
 
@@ -22,4 +24,4 @@ python -m pip install -r requirements.txt
 
 ## 版本
 
-本包随源码一同更新。想拿最新版，直接 `git pull` 即可，不需要重新下载。
+界面右上角显示 **14 个工具** 即为最新版。数量不对说明在跑旧代码，重启服务试试。
