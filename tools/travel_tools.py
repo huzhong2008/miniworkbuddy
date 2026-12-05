@@ -24,11 +24,26 @@ from datetime import date as _date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 
+from . import spot_traits
 from .base import Tool
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 OUTPUT_DIR = ROOT / "output"
+
+# ---------------------------------------------------------------- 排程时间常量
+#
+# 这些值决定了"一天几点开始、几点收工、什么时候算晚上"。
+# 单独抽出来是因为**三处地方**都要用同一套口径：
+#   plan_itinerary 的文字输出、晚间延长的门控、draw_timeline 画图。
+# 以前只有画图里写死了一个 09:00，文字部分完全不提结束时间，
+# 图和文字对不上也没人发现。
+DAY_START_MIN = 9 * 60          # 每天 09:00 出发
+EVENING_START_MIN = 18 * 60     # 18:00 之后算晚间（实测夜场普遍 18:00 起）
+EVENING_CAP_MIN = 20 * 60       # 晚间最晚收在 20:00
+# 18:00 之后只允许这两类景点——逛街和看夜景，不能是爬山或博物馆
+EVENING_CATEGORIES = frozenset(spot_traits.EVENING_CATEGORIES)
+SLOT_ORDER = spot_traits.SLOTS    # 上午 → 白天 → 午后 → 晚上
 
 
 def _dump_json(name: str, payload: dict) -> None:
@@ -1390,6 +1405,57 @@ def _clock(minutes: float) -> str:
     return f"{total // 60:02d}:{total % 60:02d}"
 
 
+def _slot_sort_key(spot: dict) -> tuple:
+    """当日排序键：时段优先，同时段内最费时的排最前。
+
+    为什么同时段内按时长降序：客流实测显示开园后半小时最松、
+    10:00-14:00 最挤、闭馆前两小时回落。把最费时、最怕排队的放前面，
+    等于让人流高峰落在已经进场的时段里。
+    末位用名称兜底，保证同样输入永远得到同样的顺序。
+    """
+    slot = spot.get("_slot") or "白天"
+    rank = SLOT_ORDER.index(slot) if slot in SLOT_ORDER else SLOT_ORDER.index("白天")
+    # 同一时段内：需要体力的排最前（趁人少、体力足），其余按最费时的优先。
+    # 客流实测是"开园后半小时最松、10:00-14:00 最挤"，所以最费时的一开始就该进场。
+    heavy_first = 0 if spot.get("_stamina") == "需要体力" else 1
+    return (rank, heavy_first, -(spot.get("_minutes") or 0), spot.get("名称") or "")
+
+
+def _day_schedule(day: list[dict],
+                  evening_start_at: int | None = None) -> tuple[list[dict], float]:
+    """算出一天里每个景点的起止时刻，返回 (明细, 当天结束分钟数)。
+
+    明细每项形如 {"spot": 景点, "start": 分钟, "end": 分钟, "transfer": 上一站来这里的分钟}。
+
+    为什么必须只有这一份计算：文字输出、晚间门控、时间轴图三处都要知道"几点到几点"。
+    以前每处各算各的，图上写着 18:40 结束、文字里却说"约 5 小时"，对不上也没人发现。
+
+    evening_start_at：晚间景点从这里开始，而不是紧接白天。默认 None 表示"全部挤在一起"
+    （画的图就是这种情况）；排程判断"能不能排进晚间"时传 EVENING_START_MIN。
+    """
+    items: list[dict] = []
+    cursor = float(DAY_START_MIN)
+    for idx, spot in enumerate(day):
+        transfer = 0
+        if idx > 0:
+            # 用真实的景点间转移时间，而不是固定间隔
+            transfer = taxi_of(estimate_transfer(day[idx - 1], spot), 20, 30)[0]
+        # 晚间景点不接在下午后面——它是晚饭后去的，从 18:00 起算。
+        # 命中条件有两个：时段就是「晚上」，或者被排程显式标成了晚间（_evening）。
+        # 后者是必须的：商业街区的时段是「午后」，但它同样可以安排在晚上，
+        # 区别只在于"这次是不是特意放到晚上"。
+        is_evening = spot.get("_slot") == "晚上" or spot.get("_evening")
+        if evening_start_at is not None and is_evening:
+            cursor = max(cursor + transfer, float(evening_start_at))
+        else:
+            cursor += transfer
+        duration = float(spot.get("_minutes") or 90)
+        items.append({"spot": spot, "start": cursor, "end": cursor + duration,
+                      "transfer": transfer})
+        cursor += duration
+    return items, cursor
+
+
 def draw_timeline(city: str, itinerary: list[list[dict]], out: Path) -> str:
     """把每日行程画成时间轴（甘特图风格），保存为 PNG。"""
     try:
@@ -1402,8 +1468,7 @@ def draw_timeline(city: str, itinerary: list[list[dict]], out: Path) -> str:
     plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "Arial Unicode MS"]
     plt.rcParams["axes.unicode_minus"] = False
 
-    start_minute = 9 * 60      # 每天 09:00 出发
-    gap = 20                   # 景点之间预留 20 分钟路上时间
+    start_minute = DAY_START_MIN
     colors = ["#2563eb", "#7c3aed", "#0ea5e9", "#22c55e", "#f59e0b", "#ef4444"]
 
     days_with_items = [d for d in itinerary if d]
@@ -1415,15 +1480,13 @@ def draw_timeline(city: str, itinerary: list[list[dict]], out: Path) -> str:
 
     for di, day in enumerate(itinerary):
         y = len(itinerary) - 1 - di          # Day1 画在最上方
-        cursor = start_minute
-        for si, spot in enumerate(day):
+        # 时刻完全来自 _day_schedule，跟文字输出同一套口径
+        # （晚间景点按 18:00 起算，图上不会挤在下午）
+        schedule, end_minute = _day_schedule(day, evening_start_at=EVENING_START_MIN)
+        for si, item in enumerate(schedule):
+            spot = item["spot"]
             duration = spot["_minutes"]
-            if si > 0:
-                # 用真实的景点间转移时间，而不是固定间隔
-                gap = taxi_of(estimate_transfer(day[si - 1], spot), 20, 30)[0]
-            else:
-                gap = 0
-            cursor += gap
+            cursor = item["start"]
             ax.barh(y, duration, left=cursor, height=0.52,
                     color=colors[si % len(colors)], edgecolor="white", linewidth=1.2)
             if duration >= 75:
@@ -1432,10 +1495,9 @@ def draw_timeline(city: str, itinerary: list[list[dict]], out: Path) -> str:
             else:
                 ax.text(cursor + duration / 2, y + 0.30, spot["名称"], ha="center", va="bottom",
                         color="#334155", fontsize=8)
-            cursor += duration
-        max_end = max(max_end, cursor)
+        max_end = max(max_end, end_minute)
         if day:
-            ax.text(cursor + 4, y, f"结束 {_clock(cursor)}", va="center",
+            ax.text(end_minute + 4, y, f"结束 {_clock(end_minute)}", va="center",
                     fontsize=8, color="#64748b")
 
     ax.set_yticks([len(itinerary) - 1 - i for i in range(len(itinerary))])
@@ -2253,9 +2315,14 @@ class PlanItinerary(Tool):
             must_visit: str = "", exclude: str = "", max_spots: int = 0) -> str:
         days = max(1, int(_num(days, 3)))
         rule = dict(self.PACE.get(str(pace).strip(), self.PACE["舒适"]))
-        if max_spots and int(max_spots) > 0:
-            # 用户要求"每天少排几个"，覆盖节奏默认值
+        # 用户是否**显式**限制过每天景点数。这决定了晚间能不能多排一个：
+        #   用户说了「别排那么多」→ 严格控制，绝不超过
+        #   只是节奏默认值     → 允许晚间多排一个（否则白天排满后规则 3 永远不生效）
+        user_max_spots = bool(max_spots) and int(max_spots) > 0
+        if user_max_spots:
             rule["max_spots"] = max(1, int(max_spots))
+        # 晚间延长允许的景点数上限
+        evening_room = rule["max_spots"] if user_max_spots else rule["max_spots"] + 1
         wanted = _split_tags(tags)
         banned = {x.strip() for x in _split_tags(exclude) if x.strip()}
 
@@ -2278,6 +2345,12 @@ class PlanItinerary(Tool):
             r["_price"] = info["value"]
             r["_price_info"] = info
             r["_minutes"] = int(_num(r["建议时长"], 90))
+            # 三维标签：优先用 spots.csv 里打好的列；还没打标的（比如人工新加的行）
+            # 用 spot_traits 现算兜底，避免排程因为缺列直接失去依据
+            traits = spot_traits.classify(r)
+            r["_cat"] = (r.get("类别") or "").strip() or traits["类别"]
+            r["_stamina"] = (r.get("体力") or "").strip() or traits["体力"]
+            r["_slot"] = (r.get("时段") or "").strip() or traits["时段"]
             r["_score"] = sum(2 for t in wanted if t in r["_tags"]) + (1 if r["_price"] == 0 else 0)
             pool.append(r)
 
@@ -2341,9 +2414,145 @@ class PlanItinerary(Tool):
                 if not take(richest, i):
                     break
 
-        lines = [f"{city} {days} 天行程（{pace}节奏，偏好：{tags or '不限'}）", ""]
         notes = _notes_map()
         foods = _food_rows(city)
+        # 晚间的说明/体力衔接说明会被写进每天的「排程理由」，先攒起来
+        day_notes: dict[int, list[str]] = defaultdict(list)
+
+        def _sort_day(i: int) -> None:
+            """按时段排序（规则 2）。"""
+            itinerary[i].sort(key=_slot_sort_key)
+
+        def _is_heavy_day(i: int) -> bool:
+            return any(s.get("_stamina") == "需要体力" for s in itinerary[i])
+
+        def _is_light_spot(spot: dict) -> bool:
+            return spot.get("_stamina") != "需要体力"
+
+        # ---------------- pass 1：先按时段排一遍 ----------------
+        for i in range(days):
+            _sort_day(i)
+
+        # ---------------- pass 2：体力平衡（规则 4） ----------------
+        #
+        # 前一天爬山/长时间步行，后一天尽量安排轻松的。做法是"同类换出"：
+        # 只在第 i 天自己的区域里找更轻的替补，不动跨区结构
+        # （跨区换会把原本合理的"一天一片区"打散，得不偿失）。
+        # 换不到就如实说明，绝不假装做到。
+        for i in range(1, days):
+            if not _is_heavy_day(i - 1) or not _is_heavy_day(i):
+                continue
+            day = itinerary[i]
+            heavy = [s for s in day if s.get("_stamina") == "需要体力"]
+            if not heavy:
+                continue
+            # 当天可能横跨多个区，按景点所在区域逐个找替补
+            swapped = False
+            for victim in sorted(heavy, key=lambda s: (s.get("_minutes") or 0, s.get("名称") or "")):
+                area = (victim.get("区域") or "").strip()
+                budget = sum(s["_minutes"] for s in day) - victim["_minutes"]
+                candidates = [
+                    s for s in by_area.get(area, [])
+                    if s["名称"] not in used
+                    and _is_light_spot(s)
+                    and budget + s["_minutes"] <= rule["max_minutes"]
+                    and s.get("_cat") not in EVENING_CATEGORIES
+                ]
+                if not candidates:
+                    continue
+                # 优先挑体力最轻的，其次时长短的
+                candidates.sort(key=lambda s: (
+                    {"轻松不累": 0, "强度适中": 1}.get(s.get("_stamina"), 2),
+                    s["_minutes"], s.get("名称") or "",
+                ))
+                pick = candidates[0]
+                day.remove(victim)
+                day.append(pick)
+                used.discard(victim["名称"])
+                used.add(pick["名称"])
+                day_notes[i].append(
+                    f"Day{i + 1} 原本要承接前一天的体力消耗，"
+                    f"已把「{victim['名称']}」换成较轻的「{pick['名称']}」"
+                )
+                swapped = True
+                break
+            if not swapped:
+                day_notes[i].append(
+                    f"同区域已没有更轻的替代景点，Day{i + 1} 仍承接前一天的体力消耗，"
+                    f"建议放慢节奏、留出休息时间"
+                )
+
+        # ---------------- pass 3：晚间延长（规则 3） ----------------
+        #
+        # 条件：当天没有爬山/大量步行 + 还没排满 + 能赶在 20:00 前结束。
+        # 用户显式要求的 max_spots 优先级高于"多排一个"，
+        # 所以 max_spots 已满的天不会延长。
+        for i in range(days):
+            day = itinerary[i]
+            if not day:
+                continue
+            if _is_heavy_day(i):
+                # 当天已经爬山了，别再往上加
+                continue
+            if len(day) >= evening_room:
+                continue
+            # 从全城（同区域优先）找可排到晚间的景点
+            evening_pool = [
+                s for s in pool
+                if s["名称"] not in used and s.get("_cat") in EVENING_CATEGORIES
+            ]
+            if not evening_pool:
+                # 当天可能本来就排进了商业街/夜景（区聚类时带进来的），
+                # 这时候不该说"本城没有夜间景点"——那是自相矛盾
+                if any(s.get("_cat") in EVENING_CATEGORIES for s in day):
+                    day_notes[i].append("当天已有夜间时段景点，不再追加")
+                else:
+                    day_notes[i].append(
+                        "本城库内没有可排的夜间景点（商业街 / 夜市 / 夜景），当天按白天结束"
+                    )
+                continue
+            areas_today = {(s.get("区域") or "").strip() for s in day}
+            evening_pool.sort(key=lambda s: (
+                0 if (s.get("区域") or "").strip() in areas_today else 1,
+                -s["_minutes"], s.get("名称") or "",
+            ))
+            added = False
+            for cand in evening_pool:
+                # 先给候选打上"这次排晚间"的标记，再算时刻。
+                # 不标记的话，商业街区（时段=午后）会被当成下午景点，
+                # 永远过不了"18:00 之后"这道门控——晚间延长就形同虚设。
+                cand["_evening"] = True
+                trial = sorted(day + [cand], key=_slot_sort_key)
+                schedule, end_minute = _day_schedule(trial, evening_start_at=EVENING_START_MIN)
+                item = next((x for x in schedule if x["spot"] is cand), None)
+                if item is None or item["start"] < EVENING_START_MIN or end_minute > EVENING_CAP_MIN:
+                    cand.pop("_evening", None)
+                    continue
+                day[:] = trial
+                used.add(cand["名称"])
+                day_notes[i].append(
+                    f"当天没有爬山或长时间步行，晚间加入「{cand['名称']}」"
+                    f"（{_clock(item['start'])}-{_clock(item['end'])}），"
+                    f"全天 {_clock(end_minute)} 结束"
+                )
+                added = True
+                break
+            if not added:
+                _, end_minute = _day_schedule(day, evening_start_at=EVENING_START_MIN)
+                if end_minute > EVENING_CAP_MIN:
+                    day_notes[i].append(
+                        f"当天已排到 {_clock(end_minute)}，超过 20:00，不再增加景点"
+                    )
+                elif any(s.get("_cat") in EVENING_CATEGORIES for s in day):
+                    day_notes[i].append("当天已有夜间时段景点，不再追加")
+                else:
+                    day_notes[i].append("晚间没有能赶上 20:00 前结束的景点，当天按白天结束")
+
+        # 三趟都跑完再统一排一次，保证最终顺序仍然是"上午→白天→午后→晚上"
+        for i in range(days):
+            _sort_day(i)
+
+        lines = [f"{city} {days} 天行程（{pace}节奏，偏好：{tags or '不限'}）", ""]
 
         # 用户指定的必去地点：优先塞进"同区域的那一天"，否则塞进当天最闲的一天
         placed: list[tuple[str, int, str]] = []
@@ -2353,6 +2562,11 @@ class PlanItinerary(Tool):
                 if not name:
                     continue
                 item = _resolve_must(city, name, rows, foods)
+                # 用户指定的地点也要有时段/体力，否则会插到早上或者被晚间门控判错
+                traits = spot_traits.classify(item)
+                item["_cat"] = (item.get("类别") or "").strip() or traits["类别"]
+                item["_stamina"] = (item.get("体力") or "").strip() or traits["体力"]
+                item["_slot"] = (item.get("时段") or "").strip() or traits["时段"]
                 target = None
                 if item["区域"]:
                     for idx, day in enumerate(itinerary):
@@ -2362,7 +2576,9 @@ class PlanItinerary(Tool):
                 if target is None:
                     target = min(range(days), key=lambda idx: sum(s["_minutes"] for s in itinerary[idx]))
                 if all(s["名称"] != item["名称"] for s in itinerary[target]):
-                    itinerary[target].insert(0, item)
+                    # 不再 insert(0)——那会把夜景景点塞到早上。插入后走同一套排序键。
+                    itinerary[target].append(item)
+                    itinerary[target].sort(key=_slot_sort_key)
                 placed.append((item["名称"], target + 1, item.get("备注", "")))
             if placed:
                 lines.append("## 你指定的地点")
@@ -2416,16 +2632,33 @@ class PlanItinerary(Tool):
                 notes_day.append(f"{day_ambig} 个多来源报价不一")
             if notes_day:
                 ticket_text += f"（另有 {'、'.join(notes_day)}）"
+            # 当日体力负荷 + 预计结束时刻（跟时间轴图同一套 _day_schedule 口径）
+            heavy_n = sum(1 for s in day if s.get("_stamina") == "需要体力")
+            if heavy_n:
+                stamina_text = "偏重"
+            elif any(s.get("_stamina") == "强度适中" for s in day):
+                stamina_text = "中等"
+            else:
+                stamina_text = "轻度"
+            _, end_minute = _day_schedule(day, evening_start_at=EVENING_START_MIN)
+            over_cap = "（已超 20:00）" if end_minute > EVENING_CAP_MIN else ""
             lines.append(
                 f"{' · '.join(s['名称'] for s in day)}｜游览约 {minutes // 60} 小时{move_text}，"
                 f"{ticket_text}"
             )
+            lines.append(
+                f"体力：{stamina_text}｜预计 {_clock(end_minute)} 结束{over_cap}"
+            )
             lines.append("")
-            lines.append("| 景点 | 时长 | 门票 | 看点 | 衔接下一站 |")
-            lines.append("| --- | --- | --- | --- | --- |")
+            lines.append("| 景点 | 时段 | 时长 | 门票 | 看点 | 衔接下一站 |")
+            lines.append("| --- | --- | --- | --- | --- | --- |")
             for spot_idx, s in enumerate(day):
                 price_text = s["_price_info"]["text"] if "_price_info" in s else "待查"
                 note = notes.get(s["名称"], "") or "—"
+                # 表格里的时段要反映**实际安排在什么时候**，不是它的天生属性。
+                # 商业街区天生是「午后」，但被晚间延长挑中后实际排在 18:00，
+                # 这时还写「午后」就跟下面那行"18:00-20:00"自相矛盾了。
+                shown_slot = "晚上" if s.get("_evening") else (s.get("_slot") or "白天")
                 if spot_idx < len(transfers):
                     t = transfers[spot_idx]
                     tm, tc = taxi_of(t, 20, 30)
@@ -2443,12 +2676,28 @@ class PlanItinerary(Tool):
                 else:
                     next_text = "—"
                 lines.append(
-                    f"| {'★ ' if s.get('_must') else ''}{s['名称']} | {s['_minutes']} 分钟 "
+                    f"| {'★ ' if s.get('_must') else ''}{s['名称']} "
+                    f"| {shown_slot} | {s['_minutes']} 分钟 "
                     f"| {price_text} | {note} | {next_text} |"
                 )
             lines.append("")
+            # 排程理由：说清「为什么这么排」——同区聚类、时段排序、体力衔接/晚间延长
+            reason_bits = []
             if len(areas) == 1:
-                lines.append(f"排程理由｜当日景点同属{next(iter(areas))}，可减少往返奔波。")
+                reason_bits.append(f"当日景点同属{next(iter(areas))}，可减少往返奔波")
+            heavy_in_day = [s["名称"] for s in day if s.get("_stamina") == "需要体力"]
+            if heavy_in_day:
+                if day and day[0].get("_stamina") == "需要体力":
+                    reason_bits.append(
+                        f"「{'、'.join(heavy_in_day)}」需要体力，排在当天最前面，趁体力好时走"
+                    )
+                else:
+                    reason_bits.append(
+                        f"「{'、'.join(heavy_in_day)}」需要体力，建议趁早去、留足时间"
+                    )
+            reason_bits.extend(day_notes.get(i - 1, []))
+            if reason_bits:
+                lines.append("排程理由｜" + "；".join(reason_bits) + "。")
 
             # 美食不在每日行程里逐餐罗列，收集起来单独成节
             if foods:
@@ -2536,6 +2785,15 @@ class PlanItinerary(Tool):
             lines.append(f"（时间轴图未能生成：{type(exc).__name__}: {exc}）")
 
         # 结构化备份：供界面右侧统计栏使用
+        need = _num  # 别名，下面闭包里用得上
+
+        def _stamina_of_day(day: list[dict]) -> str:
+            if any(s.get("_stamina") == "需要体力" for s in day):
+                return "偏重"
+            if any(s.get("_stamina") == "强度适中" for s in day):
+                return "中等"
+            return "轻度"
+
         _dump_json("itinerary.json", {
             "city": city,
             "days": len(itinerary),
@@ -2543,14 +2801,21 @@ class PlanItinerary(Tool):
                 {
                     "index": i + 1,
                     "areas": sorted({s.get("区域", "") for s in day if s.get("区域")}),
-                    "minutes": round(sum(_num(s.get("建议时长"), 90) for s in day)),
-                    "ticket": round(sum(_num(s.get("门票")) for s in day)),
+                    "minutes": round(sum(need(s.get("建议时长"), 90) for s in day)),
+                    "ticket": round(sum(need(s.get("门票")) for s in day)),
+                    # 新增：当日体力负荷与预计结束时刻（revise_plan 重画时间轴要用）
+                    "stamina": _stamina_of_day(day),
+                    "end_minute": round(_day_schedule(day)[1]) if day else 0,
                     "spots": [
                         {
                             "name": s.get("名称", ""),
-                            "minutes": round(_num(s.get("建议时长"), 90)),
-                            "price": round(_num(s.get("门票"))),
+                            "minutes": round(need(s.get("建议时长"), 90)),
+                            "price": round(need(s.get("门票"))),
                             "area": s.get("区域", ""),
+                            # 新增：三列标签，缺了会让重排/重画丢信息
+                            "cat": s.get("_cat", ""),
+                            "stamina": s.get("_stamina", ""),
+                            "slot": "晚上" if s.get("_evening") else s.get("_slot", ""),
                         }
                         for s in day
                     ],
