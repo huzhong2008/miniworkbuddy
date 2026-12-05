@@ -30,19 +30,33 @@ echo.
 echo ==========================================
 echo   2. 拉取最新代码
 echo ==========================================
+if exist ".git" goto HAS_GIT
+
+echo   [提示] 当前目录不是 Git 仓库，大概率是下载 ZIP 解压出来的。
+echo          这种版本没有版本历史，无法自动更新。
+echo.
+echo          更新方式：到 GitHub 重新下载最新 ZIP，解压到一个新目录。
+echo          地址：https://github.com/huzhong2008/miniworkbuddy
+echo.
+echo          本次将直接用现有代码启动（网络与代码都没问题）。
+echo.
+goto AFTER_PULL
+
+:HAS_GIT
 git pull
 if errorlevel 1 (
   echo.
   echo   [警告] 拉取失败！可能是网络连不上 GitHub。
   echo          本次启动用的还是【本地现有代码】，不是最新版。
-  echo          如需更新，请等网络恢复后重新双击本脚本，
-  echo          或让搭档把改动的文件直接发给你。
+  echo          如需更新，请等网络恢复后重新双击本脚本。
   echo.
 ) else (
   echo.
   echo   [OK] 已拉取完成。
   echo.
 )
+
+:AFTER_PULL
 
 echo ==========================================
 echo   3. 启动
