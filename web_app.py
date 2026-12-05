@@ -50,7 +50,11 @@ PORT = 8000
 QUOTA_FILE = ROOT / "data" / "quota.json"
 QUOTA_PER_IP = 3        # 每个 IP 每天可免费用几次真模型
 QUOTA_GLOBAL = 50       # 每天全局硬上限（保护钱包的最后一道闸）
-REMOTE_MAX_STEPS = 10   # 远程访客单次最多走几步（比本机 18 步省 token）
+# 远程访客单次最多走几步。
+# 一次完整流程要 10 个工具调用（含 export_docx），10 步刚好卡在边缘，
+# 中途失败重试一次就会在导出前被截断；留 6 步余量，正常任务都能走完。
+# 可用环境变量调整，方便演示时临时放开。
+REMOTE_MAX_STEPS = int(__import__("os").getenv("MINIWORKBUDDY_REMOTE_STEPS", "16"))
 
 
 def _today() -> str:
